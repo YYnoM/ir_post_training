@@ -1,0 +1,3 @@
+[submodule "InstructIR"]
+	path = InstructIR
+	url = https://github.com/mv-lab/InstructIR.git

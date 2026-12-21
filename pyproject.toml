@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ir-post-training"
+version = "0.1.0"
+description = "Safety-Constrained LoRA Post-Training for All-in-One Image Restoration"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+
+[tool.setuptools.packages.find]
+include = ["paretosteer*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["InstructIR"]

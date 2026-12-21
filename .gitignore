@@ -1,0 +1,43 @@
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments & secrets
+.venv/
+.venv-vlm/
+venv/
+.env
+.env.*
+
+# Local workspace agent notes & editor files
+AGENTS.md
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Datasets, runs, experiment dumps & logs
+data/
+runs/
+result/
+results/
+logs/
+*.log
+*.local.csv
+
+# Model checkpoints & archives
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.npz
+*.tar.gz
+*.zip

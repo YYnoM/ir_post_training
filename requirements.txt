@@ -1,0 +1,6 @@
+# Install matched CUDA torch/torchvision separately (e.g., PyTorch 2.7.1 + torchvision 0.22.1).
+numpy>=1.26,<3
+Pillow>=10
+PyYAML>=6
+transformers>=4.49,<5
+safetensors>=0.4
