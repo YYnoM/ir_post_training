@@ -9,11 +9,9 @@ import torch
 
 
 def model_names(models):
-    names = [
-        m.strip()
-        for m in (models.split(",") if isinstance(models, str) else models)
-        if m.strip()
-    ]
+    if isinstance(models, str):
+        models = models.split(",")
+    names = [name.strip() for name in models if name.strip()]
     if not names:
         raise ValueError("Specify at least one IQA model")
     return names
@@ -44,17 +42,9 @@ def check_cache(models, device, offline):
         import pyiqa
 
         root = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
-        paths = [
-            Path(torch.hub.get_dir()),
-            Path(
-                os.getenv(
-                    "HF_HUB_CACHE",
-                    Path(os.getenv("HF_HOME", root / "huggingface")) / "hub",
-                )
-            ),
-            root / "clip",
-            root / "pyiqa",
-        ]
+        hf_home = Path(os.getenv("HF_HOME", root / "huggingface"))
+        hub = Path(os.getenv("HF_HUB_CACHE", hf_home / "hub"))
+        paths = [Path(torch.hub.get_dir()), hub, root / "clip", root / "pyiqa"]
         scores = {}
         dummy = torch.rand(
             (1, 3, 224, 224), generator=torch.Generator().manual_seed(0)
@@ -62,7 +52,7 @@ def check_cache(models, device, offline):
         for name in model_names(models):
             metric = pyiqa.create_metric(name, device=dev).eval()
             score = metric(dummy)
-            score_t = score if isinstance(score, torch.Tensor) else torch.tensor(score)
+            score_t = torch.as_tensor(score)
             if not torch.isfinite(score_t).all():
                 raise ValueError(f"Nonfinite score: {name}")
             scores[name] = float(score_t.reshape(-1)[0].item())

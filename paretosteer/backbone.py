@@ -16,6 +16,8 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .pixels import _hh1_mad, rgb_to_luma
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -64,10 +66,7 @@ def _ensure_instructir_path(root: Path = INSTRUCTIR_ROOT) -> None:
         sys.path.insert(0, root_str)
 
 
-def load_frozen_instructir(
-    device: Optional[torch.device | str] = None,
-    root: Path = INSTRUCTIR_ROOT,
-) -> nn.Module:
+def load_frozen_instructir(device: Optional[torch.device | str] = None, root: Path = INSTRUCTIR_ROOT) -> nn.Module:
     """Strictly load frozen InstructIR-7d in native FP32 eval mode."""
     _ensure_instructir_path(root)
     from models.instructir import create_model
@@ -81,11 +80,7 @@ def load_frozen_instructir(
         dec_blks=cfg["dec_blks"],
         txtdim=cfg["textdim"],
     )
-    state = torch.load(
-        root / "models/im_instructir-7d.pt",
-        map_location="cpu",
-        weights_only=True,
-    )
+    state = torch.load(root / "models/im_instructir-7d.pt", map_location="cpu", weights_only=True)
     net.load_state_dict(state, strict=True)
     net.float().eval().requires_grad_(False)
     if device is not None:
@@ -197,11 +192,7 @@ def build_text_cache(
     lang_model = AutoModel.from_pretrained(encoder, revision=revision).cpu().eval()
 
     head = LMHead(384, 256, 7)
-    lm_state = torch.load(
-        root / "models/lm_instructir-7d.pt",
-        map_location="cpu",
-        weights_only=True,
-    )
+    lm_state = torch.load(root / "models/lm_instructir-7d.pt", map_location="cpu", weights_only=True)
     head.load_state_dict(lm_state, strict=True)
     head.float().eval().requires_grad_(False)
 
@@ -228,10 +219,7 @@ def build_text_cache(
         "id_tasks": list(ID_TASKS),
         "all_keys": list(ALL_PROMPT_KEYS),
         "prompts": prompts,
-        "V_svd": svd_info["V_svd"],
-        "V_rand": svd_info["V_rand"],
-        "singular_values": svd_info["singular_values"],
-        "explained_variance_ratio": svd_info["explained_variance_ratio"],
+        **svd_info,
         "explained_variance_cum": float(svd_info["explained_variance_cum"].item()),
         "tangent_diagnostics_svd": diag_svd,
         "tangent_diagnostics_rand": diag_rand,
@@ -248,12 +236,7 @@ def build_text_cache(
     return dest
 
 
-def spherical_steer(
-    e: torch.Tensor,
-    a_txt: torch.Tensor,
-    V: torch.Tensor,
-    r_max: float = 0.6,
-) -> torch.Tensor:
+def spherical_steer(e: torch.Tensor, a_txt: torch.Tensor, V: torch.Tensor, r_max: float = 0.6) -> torch.Tensor:
     """Guarded FP32 spherical exponential map on unit sphere S^255.
 
     Properties:
@@ -275,20 +258,12 @@ def spherical_steer(
         small = r_sq < 1e-8
         # Guard BEFORE sqrt so discarded branch never sees 0 in forward or backward
         r_safe = torch.sqrt(torch.where(small, torch.ones_like(r_sq), r_sq))
-        scale = torch.where(
-            small,
-            1.0 - r_sq / (3.0 * r_max * r_max),
-            (r_max * torch.tanh(r_safe / r_max)) / r_safe,
-        )
+        scale = torch.where(small, 1.0 - r_sq / (3.0 * r_max * r_max), (r_max * torch.tanh(r_safe / r_max)) / r_safe)
         v_scaled = scale * v
         r_eff_sq = (scale * scale) * r_sq
         r_eff_safe = torch.sqrt(torch.where(small, torch.ones_like(r_eff_sq), r_eff_sq))
 
-        c_term = torch.where(
-            small,
-            1.0 - 0.5 * r_eff_sq + (1.0 / 24.0) * r_eff_sq * r_eff_sq,
-            torch.cos(r_eff_safe),
-        )
+        c_term = torch.where(small, 1.0 - 0.5 * r_eff_sq + (1.0 / 24.0) * r_eff_sq * r_eff_sq, torch.cos(r_eff_safe))
         s_term = torch.where(
             small,
             1.0 - (1.0 / 6.0) * r_eff_sq + (1.0 / 120.0) * r_eff_sq * r_eff_sq,
@@ -322,10 +297,7 @@ class SteeredInstructIR(nn.Module):
             raise ValueError(f"Expected text_basis shape (256, {D_EXT}), got {tuple(text_basis.shape)}")
         self.backbone = backbone.eval().requires_grad_(False)
         self.register_buffer("text_basis", text_basis.float().clone())
-        k2d = torch.tensor(
-            [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
-            dtype=torch.float32,
-        ) / 16.0
+        k2d = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], dtype=torch.float32) / 16.0
         self.register_buffer("binomial_kernel", k2d.view(1, 1, 3, 3))
         self.res_scale = float(res_scale)
         self.hf_scale = float(hf_scale)
@@ -412,13 +384,10 @@ class SteeredInstructIR(nn.Module):
         ):
             scale_idx = 3 - j  # dec_cond[0] pairs with enc_cond[3] (256ch) down to dec_cond[3] <-> enc_cond[0] (32ch)
             skip_mod = self._hf_skip(enc_skip, a_hf[:, scale_idx])
-            x = up(x)
-            x = x + skip_mod
-            x = decoder(x)
+            x = decoder(up(x) + skip_mod)
             x = self._steered_icb(dec_mod, x, e_steered, a_res[:, scale_idx])
 
-        x = net.ending(x)
-        x = x + padded
+        x = net.ending(x) + padded
         return x[:, :, :H, :W]
 
 
@@ -432,22 +401,13 @@ class StandaloneImageEncoder(nn.Module):
     def __init__(self, out_dim: int = 128, grid_size: int = 128) -> None:
         super().__init__()
         self.grid_size = grid_size
-        self.conv = nn.Sequential(
-            nn.Conv2d(3, 24, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(24, 48, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-        )
+        channels = (3, 24, 48, 64, 64)
+        layers = []
+        for src, dst in zip(channels, channels[1:]):
+            layers.extend((nn.Conv2d(src, dst, 3, stride=2, padding=1), nn.SiLU()))
+        self.conv = nn.Sequential(*layers)
         # 64 mean + 64 std + 6 global low-level summary stats = 134 -> out_dim
-        self.proj = nn.Sequential(
-            nn.Linear(64 * 2 + 6, out_dim),
-            nn.LayerNorm(out_dim),
-            nn.SiLU(),
-        )
+        self.proj = nn.Sequential(nn.Linear(64 * 2 + 6, out_dim), nn.LayerNorm(out_dim), nn.SiLU())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_small = F.interpolate(
@@ -461,13 +421,10 @@ class StandaloneImageEncoder(nn.Module):
         sd = feat.std(dim=(-2, -1), unbiased=False)
 
         # Compact global luma / contrast / RGB stats computed at fixed 128x128 grid
-        y = 0.2126 * x_small[:, 0] + 0.7152 * x_small[:, 1] + 0.0722 * x_small[:, 2]
+        y = rgb_to_luma(x_small)[:, 0]
         y_mean = y.mean(dim=(-2, -1)).unsqueeze(-1)
         y_std = y.std(dim=(-2, -1), unbiased=False).unsqueeze(-1)
-        y = y[:, :y.shape[-2] // 2 * 2, :y.shape[-1] // 2 * 2]
-        hh = 0.5 * (y[:, 0::2, 0::2] - y[:, 0::2, 1::2] - y[:, 1::2, 0::2] + y[:, 1::2, 1::2])
-        hf_mad = (hh.abs().flatten(1).median(dim=1, keepdim=True).values / 0.6745
-                  if hh.numel() else torch.zeros_like(y_mean))
+        hf_mad = _hh1_mad(y).unsqueeze(-1)
         rgb_mean = x_small.mean(dim=(-2, -1))  # (B, 3)
 
         vec = torch.cat([mu, sd, y_mean, y_std, hf_mad, rgb_mean], dim=-1)
@@ -527,12 +484,7 @@ class ZeroAnchoredPolicy(nn.Module):
             parts.append(txtembd.float())
         return self.mlp(torch.cat(parts, dim=-1))
 
-    def logits(
-        self,
-        x: torch.Tensor,
-        u: torch.Tensor,
-        txtembd: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    def logits(self, x: torch.Tensor, u: torch.Tensor, txtembd: Optional[torch.Tensor] = None) -> torch.Tensor:
         B = x.shape[0]
         if u.ndim == 1:
             u = u.unsqueeze(0).expand(B, -1)
@@ -542,10 +494,5 @@ class ZeroAnchoredPolicy(nn.Module):
         u_zero = torch.zeros_like(u)
         return self._raw_logits(s_img, txtembd, u) - self._raw_logits(s_img, txtembd, u_zero)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        u: torch.Tensor,
-        txtembd: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, u: torch.Tensor, txtembd: Optional[torch.Tensor] = None) -> torch.Tensor:
         return torch.tanh(self.logits(x, u, txtembd))

@@ -28,7 +28,6 @@ class _Checkpoint(nn.Module):
 
     def forward(self, x):
         if self.training and torch.is_grad_enabled():
-            # Replay the same gate during backward, after the outer context exits.
             return checkpoint(_run, self.block, _gate.get(), x, use_reentrant=False)
         return self.block(x)
 
@@ -42,21 +41,15 @@ class LoRAConv1x1(nn.Module):
         self.dropout = nn.Dropout2d(dropout) if dropout else nn.Identity()
         self.lora_a = nn.Conv2d(base.in_channels, rank, 1, bias=False).to(base.weight)
         self.lora_b = nn.Conv2d(
-            rank,
-            base.out_channels,
-            1,
-            stride=base.stride,
-            padding=base.padding,
-            padding_mode=base.padding_mode,
-            bias=False,
+            rank, base.out_channels, 1, stride=base.stride,
+            padding=base.padding, padding_mode=base.padding_mode, bias=False,
         ).to(base.weight)
         nn.init.kaiming_uniform_(self.lora_a.weight, a=math.sqrt(5))
         nn.init.zeros_(self.lora_b.weight)
 
     def forward(self, x, gate=None):
         h = self.lora_a(self.dropout(x))
-        if gate is None:
-            gate = _gate.get()
+        gate = _gate.get() if gate is None else gate
         if gate is not None:
             h = h * gate.to(h)
         return self.base(x) + self.scale * self.lora_b(h)
@@ -68,10 +61,7 @@ class LoRAConv1x1(nn.Module):
         a = self.lora_a.weight.float().flatten(1)
         if gate_1d is not None:
             a = a * gate_1d.to(a).reshape(-1, 1)
-        conv.weight.add_(
-            (self.lora_b.weight.float().flatten(1) @ a).reshape_as(conv.weight),
-            alpha=self.scale,
-        )
+        conv.weight.add_((self.lora_b.weight.float().flatten(1) @ a).reshape_as(conv.weight), alpha=self.scale)
         return conv.to(dtype=orig_dtype)
 
 
@@ -79,69 +69,37 @@ class PreferenceLoRAGate(nn.Module):
     def __init__(self, pref_dim, rank=8, hidden_dim=32):
         super().__init__()
         self.pref_dim = pref_dim
-        self.net = nn.Sequential(
-            nn.Linear(pref_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, rank)
-        )
+        self.net = nn.Sequential(nn.Linear(pref_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, rank))
 
     def forward(self, u):
         u = u.to(self.net[0].weight)
         g = self.net(u)
-        g = (
-            u + u * (1 - u) * g
-            if self.pref_dim == 1
-            else g - self.net(torch.zeros_like(u))
-        )
+        g = u + u * (1 - u) * g if self.pref_dim == 1 else g - self.net(torch.zeros_like(u))
         return g[:, :, None, None]
-
-
-def _unwrap(model):
-    for name, m in list(model.named_modules()):
-        if isinstance(m, _Checkpoint):
-            model.set_submodule(name, m.block)
 
 
 class LoRAInstructIR(nn.Module):
     def __init__(
-        self,
-        backbone,
-        rank=8,
-        alpha=8.0,
-        dropout=0.0,
-        use_checkpoint=False,
-        target_roots=_ROOTS,
-        target_modules=("conv1", "conv3", "conv4", "conv5"),
-        pref_dim=None,
+        self, backbone, rank=8, alpha=8.0, dropout=0.0, use_checkpoint=False,
+        target_roots=_ROOTS, target_modules=("conv1", "conv3", "conv4", "conv5"), pref_dim=None,
     ):
         super().__init__()
         self.backbone = deepcopy(backbone).requires_grad_(False)
-        self.pref_gate = (
-            PreferenceLoRAGate(pref_dim, rank).to(next(backbone.parameters()))
-            if pref_dim
-            else None
-        )
+        self.pref_gate = PreferenceLoRAGate(pref_dim, rank).to(next(backbone.parameters())) if pref_dim else None
         self.config = dict(
-            rank=rank,
-            alpha=alpha,
-            target_roots=tuple(target_roots),
-            target_modules=tuple(target_modules),
-            pref_dim=pref_dim,
-            assets_sha256=assets_sha256(),
+            rank=rank, alpha=alpha, target_roots=tuple(target_roots),
+            target_modules=tuple(target_modules), pref_dim=pref_dim, assets_sha256=assets_sha256(),
         )
         for name, m in list(self.backbone.named_modules()):
-            root = name.split(".")[0]
-            if type(m).__name__ != "NAFBlock" or root not in target_roots:
+            if type(m).__name__ != "NAFBlock" or name.partition(".")[0] not in self.config["target_roots"]:
                 continue
-            for key in target_modules:
+            for key in self.config["target_modules"]:
                 setattr(m, key, LoRAConv1x1(getattr(m, key), rank, alpha, dropout))
             if use_checkpoint:
                 self.backbone.set_submodule(name, _Checkpoint(m))
 
     def forward(self, inp, txtembd, pref_u=None):
-        gate = (
-            self.pref_gate(pref_u)
-            if self.pref_gate is not None and pref_u is not None
-            else None
-        )
+        gate = self.pref_gate(pref_u) if self.pref_gate is not None and pref_u is not None else None
         return _run(self.backbone, gate, inp, txtembd)
 
     def trainable_parameters(self):
@@ -155,35 +113,32 @@ class LoRAInstructIR(nn.Module):
 
     @torch.no_grad()
     def export_merged_backbone(self, pref_u_fixed=None):
+        if pref_u_fixed is not None and self.pref_gate is None:
+            raise ValueError("pref_u_fixed requires a preference-gated adapter")
         model = deepcopy(self.backbone)
-        _unwrap(model)
-        gate = None
-        if pref_u_fixed is not None:
-            gate = self.pref_gate(
-                torch.as_tensor(pref_u_fixed).reshape(1, -1)
-            ).flatten()
+        for name, m in list(model.named_modules()):
+            if isinstance(m, _Checkpoint):
+                model.set_submodule(name, m.block)
+        gate = self.pref_gate(torch.as_tensor(pref_u_fixed).reshape(1, -1)).flatten() if pref_u_fixed is not None else None
         for name, m in list(model.named_modules()):
             if isinstance(m, LoRAConv1x1):
                 model.set_submodule(name, m.merged_conv(gate))
         return model.eval()
 
     def _adapter(self):
-        # Canonical names independent of checkpoint wrappers.
         state = {}
 
         def visit(module, prefix):
             if isinstance(module, _Checkpoint):
                 visit(module.block, prefix)
-                return
-            if isinstance(module, LoRAConv1x1):
+            elif isinstance(module, LoRAConv1x1):
                 state[prefix + "lora_a.weight"] = module.lora_a.weight
                 state[prefix + "lora_b.weight"] = module.lora_b.weight
-                return
-            if isinstance(module, PreferenceLoRAGate):
+            elif isinstance(module, PreferenceLoRAGate):
                 state.update({prefix + k: p for k, p in module.named_parameters()})
-                return
-            for name, m in module.named_children():
-                visit(m, prefix + name + ".")
+            else:
+                for name, m in module.named_children():
+                    visit(m, prefix + name + ".")
 
         visit(self, "")
         return state
@@ -192,36 +147,23 @@ class LoRAInstructIR(nn.Module):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        torch.save(
-            dict(
-                config=self.config,
-                state_dict={k: v.detach().cpu() for k, v in self._adapter().items()},
-            ),
-            tmp,
-        )
+        torch.save(dict(config=self.config, state_dict={k: v.detach().cpu() for k, v in self._adapter().items()}), tmp)
         tmp.replace(path)
 
     @torch.no_grad()
     def load_adapter(self, path, map_location="cpu", allow_pref_upgrade=False):
         data = torch.load(path, map_location=map_location, weights_only=True)
-        state = self._adapter()
-        cfg_in = data["config"]
-        sd_in = data["state_dict"]
-        if allow_pref_upgrade and cfg_in.get("pref_dim") is None and self.config.get("pref_dim") is not None:
-            for k in ("rank", "alpha", "target_roots", "target_modules", "assets_sha256"):
-                if cfg_in.get(k) != self.config.get(k):
-                    raise ValueError(f"Adapter config mismatch on '{k}'")
-            target_keys = {k for k in state if not k.startswith("pref_gate.")}
-            if target_keys != sd_in.keys():
-                raise ValueError("Adapter LoRA keys mismatch during preference upgrade")
-            if any(state[k].shape != sd_in[k].shape for k in target_keys):
-                raise ValueError("Adapter tensor shape mismatch during preference upgrade")
-            for k in target_keys:
-                state[k].copy_(sd_in[k])
-            return
-        if cfg_in != self.config or state.keys() != sd_in.keys():
-            raise ValueError("Adapter configuration or keys mismatch")
-        if any(p.shape != sd_in[k].shape for k, p in state.items()):
-            raise ValueError("Adapter tensor shape mismatch")
-        for k, p in state.items():
-            p.copy_(sd_in[k])
+        state, cfg_in, sd_in = self._adapter(), data["config"], data["state_dict"]
+        upgrade = allow_pref_upgrade and cfg_in.get("pref_dim") is None and self.config.get("pref_dim") is not None
+        if upgrade:
+            if any(cfg_in.get(k) != self.config.get(k) for k in ("rank", "alpha", "target_roots", "target_modules", "assets_sha256")):
+                raise ValueError("Adapter config mismatch during preference upgrade")
+            keys = {k for k in state if not k.startswith("pref_gate.")}
+        else:
+            if cfg_in != self.config:
+                raise ValueError("Adapter configuration mismatch")
+            keys = set(state)
+        if keys != sd_in.keys() or any(state[k].shape != sd_in[k].shape for k in keys):
+            raise ValueError("Adapter keys or tensor shapes mismatch")
+        for k in keys:
+            state[k].copy_(sd_in[k])

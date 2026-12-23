@@ -32,46 +32,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 3. bench
     pb = sub.add_parser("bench", help="Benchmark implemented forward, policy, and VLM duel latency + VRAM")
-    pb.add_argument("--manifest", type=Path, required=True)
-    pb.add_argument("--cache", type=Path, required=True)
     pb.add_argument("--out", type=Path, default=Path("runs/bench"))
-    pb.add_argument("--device", type=str, default="cuda")
-    pb.add_argument("--crop", type=int, default=256)
     pb.add_argument("--steps", type=int, default=20)
-    pb.add_argument("--judge-mode", choices=("packed", "multi"), default="packed")
-    pb.add_argument("--vlm", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct")
-    pb.add_argument("--mock-judge", action="store_true")
 
     # 4. gate-a
     pa = sub.add_parser("gate-a", help="Run Gate A (VLM trap/consistency calibration, C_struct ROC & sigma sweep)")
-    pa.add_argument("--manifest", type=Path, required=True)
-    pa.add_argument("--cache", type=Path, required=True)
     pa.add_argument("--out", type=Path, default=Path("runs/gate_a"))
-    pa.add_argument("--device", type=str, default="cuda")
-    pa.add_argument("--crop", type=int, default=256)
     pa.add_argument("--limit", type=int, default=32)
     pa.add_argument("--sigma-scenes", type=int, default=8)
-    pa.add_argument("--judge-mode", choices=("packed", "multi"), default="packed")
-    pa.add_argument("--vlm", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct")
-    pa.add_argument("--mock-judge", action="store_true")
     pa.add_argument("--seed", type=int, default=123)
 
     # 5. gate-b
     pg = sub.add_parser("gate-b", help="Run Gate B (Reachability H_x, balanced 8-survivor search & unscreened audit)")
-    pg.add_argument("--manifest", type=Path, required=True)
-    pg.add_argument("--cache", type=Path, required=True)
     pg.add_argument("--out", type=Path, default=Path("runs/gate_b"))
-    pg.add_argument("--device", type=str, default="cuda")
-    pg.add_argument("--crop", type=int, default=256)
     pg.add_argument("--limit", type=int, default=24)
     pg.add_argument("--candidates", type=int, default=64)
     pg.add_argument("--audit-scenes", type=int, default=4)
-    pg.add_argument("--judge-mode", choices=("packed", "multi"), default="packed")
-    pg.add_argument("--vlm", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct")
-    pg.add_argument("--mock-judge", action="store_true")
     pg.add_argument("--seed", type=int, default=2026)
 
     for command in (pb, pa, pg):
+        command.add_argument("--manifest", type=Path, required=True)
+        command.add_argument("--cache", type=Path, required=True)
+        command.add_argument("--device", type=str, default="cuda")
+        command.add_argument("--crop", type=int, default=256)
+        command.add_argument("--judge-mode", choices=("packed", "multi"), default="packed")
+        command.add_argument("--vlm", type=str, default="Qwen/Qwen2.5-VL-3B-Instruct")
+        command.add_argument("--mock-judge", action="store_true")
         command.add_argument("--judge-device")
 
     models = "topiq_nr,liqe,maniqa-pipal"
@@ -131,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--judge-device", default=None if command is gate else "cuda")
         command.add_argument("--mock-7b", action="store_true")
         command.add_argument("--allow-online", action="store_false", dest="offline")
-        command.add_argument("--max-new-tokens", type=int, default=512)
+        command.add_argument("--max-new-tokens", type=int, default=1024)
     backends = ("q_insight_cmp", "visualquality_r1", "qwen25_vl_7b", "mock")
     gate.add_argument("--backend", choices=backends, default=backends[0])
     gate.add_argument("--model-id")
@@ -155,21 +141,47 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _validate_numbers(parser, args):
+    import math
+
+    train = args.cmd.startswith("train-lora-")
+    if args.cmd in ("gate-a-7b", "mine-candidates", "score-queue-7b"):
+        for key, value in vars(args).items():
+            if type(value) in (float, int):
+                positive = key in ("top_k", "max_pairs_per_scene", "max_new_tokens") or (
+                    key == "limit" and args.cmd == "gate-a-7b"
+                )
+                if not math.isfinite(value) or value < 0 or (positive and value == 0):
+                    parser.error("invalid --" + key.replace("_", "-"))
+        return
+    if train:
+        positive = ("steps", "rank", "alpha", "lr", "batch_size", "save_every", "beta")
+        nonnegative = ("crop", "seed", "safe_weight", "ref_weight", "lift_weight")
+    else:
+        positive = ("steps", "limit", "candidates", "sigma_scenes", "per_task")
+        nonnegative = ("audit_scenes", "crop", "seed", "n_sobol", "n_structured", "board_scenes")
+    for key in positive + nonnegative:
+        value = getattr(args, key, None)
+        if value is None:
+            continue
+        if (train and not math.isfinite(value)) or value < 0 or (key in positive and value == 0):
+            rule = "positive" if key in positive else "nonnegative"
+            prefix = "finite and " if train else ""
+            parser.error(f"--{key.replace('_', '-')} must be {prefix}{rule}")
+    if not 0 <= getattr(args, "confirm_ratio", 0) < 1:
+        parser.error("--confirm-ratio must be in [0, 1)")
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    _validate_numbers(parser, args)
     if args.cmd in ("gate-a-7b", "mine-candidates", "score-queue-7b"):
-        import math
         from .judge_7b import run_gate_a_7b, score_candidate_queue_7b
         from .mine_pairs import mine_candidates
 
         options = vars(args).copy()
         cmd = options.pop("cmd")
-        for key, value in options.items():
-            if type(value) in (float, int):
-                positive = key in ("top_k", "max_pairs_per_scene", "max_new_tokens") or (key == "limit" and cmd == "gate-a-7b")
-                if not math.isfinite(value) or value < 0 or (positive and value == 0):
-                    parser.error("invalid --" + key.replace("_", "-"))
         if cmd == "score-queue-7b":
             result = score_candidate_queue_7b(options.pop("queue"), options.pop("out"), **options)
         else:
@@ -182,30 +194,13 @@ def main() -> None:
         print(json.dumps(result, indent=2))
         return
     if args.cmd.startswith("train-lora-"):
-        import math
         from .train_lora import train_lora_light, train_lora_pref
 
         options = vars(args).copy()
         command = options.pop("cmd")
-        for key in ("steps", "rank", "alpha", "lr", "batch_size", "save_every", "beta"):
-            val = options.get(key)
-            if val is not None and (not math.isfinite(val) or not val > 0):
-                parser.error("--" + key.replace("_", "-") + " must be finite and positive")
-        for key in ("crop", "seed", "safe_weight", "ref_weight", "lift_weight"):
-            val = options.get(key)
-            if val is not None and (not math.isfinite(val) or val < 0):
-                parser.error("--" + key.replace("_", "-") + " must be finite and nonnegative")
         trainer = train_lora_light if command == "train-lora-light" else train_lora_pref
         print(json.dumps(trainer(**options), indent=2))
         return
-    for name in ("steps", "limit", "candidates", "sigma_scenes", "per_task"):
-        if getattr(args, name, 1) <= 0:
-            parser.error(f"--{name.replace('_', '-')} must be positive")
-    for name in ("audit_scenes", "crop", "n_sobol", "n_structured", "board_scenes"):
-        if getattr(args, name, 0) < 0:
-            parser.error(f"--{name.replace('_', '-')} must be nonnegative")
-    if not 0 <= getattr(args, "confirm_ratio", 0) < 1:
-        parser.error("--confirm-ratio must be in [0, 1)")
     if args.cmd == "check-pyiqa-cache":
         from .check_pyiqa_cache import check_cache
         print(json.dumps(check_cache(args.models, args.device, args.offline), indent=2))
@@ -233,53 +228,21 @@ def main() -> None:
             allow_benchmark_names=args.allow_benchmark_names,
         )
         print(json.dumps({"manifest": str(dest), "counts": counts}, indent=2))
-    elif args.cmd == "bench":
-        rep = run_bench(
-            args.manifest,
-            args.cache,
-            args.out,
-            device=args.device,
-            crop_size=args.crop,
-            steps=args.steps,
-            judge_mode=args.judge_mode,
-            judge_device=args.judge_device,
-            model_id=args.vlm,
-            mock_judge=args.mock_judge,
-        )
-        print(json.dumps(rep, indent=2))
-    elif args.cmd == "gate-a":
-        rep = run_gate_a(
-            args.manifest,
-            args.cache,
-            args.out,
-            device=args.device,
-            crop_size=args.crop,
-            limit=args.limit,
-            sigma_scenes=args.sigma_scenes,
-            judge_mode=args.judge_mode,
-            judge_device=args.judge_device,
-            model_id=args.vlm,
-            mock_judge=args.mock_judge,
-            seed=args.seed,
-        )
-        print(json.dumps({"automated_verdict": rep["automated_verdict"], "trap_acc": rep["overall_obvious_trap_accuracy"], "swap_cons": rep["decisive_swap_consistency"], "calls": rep["total_vlm_directional_calls"]}, indent=2))
-    elif args.cmd == "gate-b":
-        rep = run_gate_b(
-            args.manifest,
-            args.cache,
-            args.out,
-            device=args.device,
-            crop_size=args.crop,
-            limit=args.limit,
-            n_candidates=args.candidates,
-            audit_scenes=args.audit_scenes,
-            judge_mode=args.judge_mode,
-            judge_device=args.judge_device,
-            model_id=args.vlm,
-            mock_judge=args.mock_judge,
-            seed=args.seed,
-        )
-        print(json.dumps({"automated_verdict": rep["automated_verdict"], "matchups": rep["head_to_head_matchups"], "flip_rate": rep["unscreened_audit"]["winner_flip_rate"], "calls": rep["actual_vlm_directional_calls"]}, indent=2))
+    else:
+        options = vars(args).copy()
+        cmd = options.pop("cmd")
+        options["crop_size"] = options.pop("crop")
+        options["model_id"] = options.pop("vlm")
+        if cmd == "gate-b":
+            options["n_candidates"] = options.pop("candidates")
+        run = {"bench": run_bench, "gate-a": run_gate_a, "gate-b": run_gate_b}[cmd]
+        rep = run(options.pop("manifest"), options.pop("cache"), options.pop("out"), **options)
+        if cmd == "bench":
+            print(json.dumps(rep, indent=2))
+        elif cmd == "gate-a":
+            print(json.dumps({"automated_verdict": rep["automated_verdict"], "trap_acc": rep["overall_obvious_trap_accuracy"], "swap_cons": rep["decisive_swap_consistency"], "calls": rep["total_vlm_directional_calls"]}, indent=2))
+        else:
+            print(json.dumps({"automated_verdict": rep["automated_verdict"], "matchups": rep["head_to_head_matchups"], "flip_rate": rep["unscreened_audit"]["winner_flip_rate"], "calls": rep["actual_vlm_directional_calls"]}, indent=2))
 
 
 if __name__ == "__main__":

@@ -37,12 +37,7 @@ from .judge import (
     build_diff_zoom_canvas,
     compute_input_fixed_roi_bank,
 )
-from .metrics import (
-    normalized_deltas,
-    r_target_reward,
-    safety_penalty,
-    ssim_structure_ms,
-)
+from .metrics import AXIS_NAMES, normalized_deltas, r_target_reward, safety_penalty, ssim_structure_ms
 from .pixels import (
     D_PIXEL_MIN,
     D_PIXEL_PLUS,
@@ -78,9 +73,17 @@ def _zoom(x, roi):
     return f"{sx:.1f}x" if abs(sx - sy) < 0.05 else f"{sx:.1f}x horizontal, {sy:.1f}x vertical"
 
 
-def _sync(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+def _init_cuda_peak(*devices):
+    for dev in dict.fromkeys(devices):
+        if dev.type == "cuda":
+            torch.cuda.init()
+            torch.cuda.reset_peak_memory_stats(dev)
+
+
+def _sync(*devices: torch.device) -> None:
+    for device in dict.fromkeys(devices):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
 
 def load_text_cache(cache_path: Path) -> Dict[str, object]:
@@ -102,6 +105,22 @@ def _make_judge(
     if judge_device is not None:
         device = str(_resolve_device(judge_device))
     return QwenVLMJudge(model_id=model_id, device=device, mode=judge_mode)
+
+
+def _load_gate_models(text_cache_path, dev, mock_judge, model_id, judge_mode, judge_device, *, bench=False):
+    cache = load_text_cache(text_cache_path)
+
+    backbone = load_frozen_instructir(device=dev)
+    steered = SteeredInstructIR(backbone, cache["V_svd"]).to(dev)
+    policy = ZeroAnchoredPolicy(action_dim=D_INTERNAL).to(dev).eval() if bench else None
+    judge = _make_judge(mock_judge, model_id, str(dev), judge_mode, judge_device)
+    return cache, backbone, steered, judge, policy
+
+
+def _peak_gb(dev):
+    if dev.type != "cuda":
+        return 0.0, 0.0
+    return torch.cuda.max_memory_allocated(dev) / 1024**3, torch.cuda.max_memory_reserved(dev) / 1024**3
 
 
 def _sample_candidates_uniform(dim: int, n: int, rng: torch.Generator, bound: float = 0.95) -> torch.Tensor:
@@ -139,23 +158,16 @@ def run_bench(
     items = load_manifest(manifest_csv, split="dev")
     if not items:
         raise ValueError("No dev items found in manifest")
-    cache = load_text_cache(text_cache_path)
-
-    backbone = load_frozen_instructir(device=dev)
-    steered = SteeredInstructIR(backbone, cache["V_svd"]).to(dev)
-    policy = ZeroAnchoredPolicy(action_dim=D_INTERNAL).to(dev).eval()
-    judge_dev = _resolve_device(judge_device) if (judge_device is not None and not mock_judge) else dev
-    judge = _make_judge(mock_judge, model_id, str(dev), judge_mode, judge_device)
-
+    cache, backbone, steered, judge, policy = _load_gate_models(
+        text_cache_path, dev, mock_judge, model_id, judge_mode, judge_device, bench=True
+    )
+    judge_dev = _resolve_device(judge_device) if judge_device is not None and not mock_judge else dev
     item = items[0]
     x = load_image_tensor(item.input_path, crop_size=crop_size, device=dev)
     e = cache["prototypes"][item.prompt_key].to(dev).unsqueeze(0)
     u = torch.tensor([[0.8, 0.0, 0.0]], device=dev)
 
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-    if judge_dev.type == "cuda" and judge_dev != dev:
-        torch.cuda.reset_peak_memory_stats(judge_dev)
+    _init_cuda_peak(dev, judge_dev)
 
     # Warmup
     y0 = backbone(x, e)
@@ -164,17 +176,10 @@ def run_bench(
     y_s = steered(x, e, a0)
     roi = compute_input_fixed_roi_bank(x, y0)[0]
     _ = judge.duel(x, y_s, y0, roi, "clean_+", y0=y0)
-    _sync(dev)
-    if judge_dev != dev:
-        _sync(judge_dev)
+    _sync(dev, judge_dev)
 
-    warm_alloc = warm_reserved = 0.0
-    if dev.type == "cuda":
-        warm_alloc = torch.cuda.max_memory_allocated(dev) / 1024**3
-        warm_reserved = torch.cuda.max_memory_reserved(dev) / 1024**3
-        torch.cuda.reset_peak_memory_stats(dev)
-    if judge_dev.type == "cuda" and judge_dev != dev:
-        torch.cuda.reset_peak_memory_stats(judge_dev)
+    warm_alloc, warm_reserved = _peak_gb(dev)
+    _init_cuda_peak(dev, judge_dev)
 
     def time_fn(fn, n_iters: int) -> Dict[str, float]:
         times = []
@@ -194,14 +199,10 @@ def run_bench(
     duel_times = []
     last_rec: Optional[DuelRecord] = None
     for _ in range(max(4, min(steps, 12))):
-        _sync(dev)
-        if judge_dev != dev:
-            _sync(judge_dev)
+        _sync(dev, judge_dev)
         t0 = time.perf_counter()
         last_rec = judge.duel(x, y_s, y0, roi, "clean_+", y0=y0)
-        _sync(dev)
-        if judge_dev != dev:
-            _sync(judge_dev)
+        _sync(dev, judge_dev)
         duel_times.append((time.perf_counter() - t0) * 1000.0)
 
     assert last_rec and not last_rec.skipped_identical and last_rec.n_visual_tokens > 0
@@ -211,13 +212,8 @@ def run_bench(
     # Route B (B=4, M=4): 32 bidirectional duels (64 dirs) + 32 steered forwards
     est_route_b_s = (32.0 * duel_ms + 32.0 * t_steered["p50_ms"]) / 1000.0
 
-    peak_alloc_gb = float(torch.cuda.max_memory_allocated(dev) / (1024**3)) if dev.type == "cuda" else 0.0
-    peak_res_gb = float(torch.cuda.max_memory_reserved(dev) / (1024**3)) if dev.type == "cuda" else 0.0
-    judge_peak_alloc_gb = (
-        float(torch.cuda.max_memory_allocated(judge_dev) / (1024**3))
-        if judge_dev.type == "cuda"
-        else 0.0
-    )
+    peak_alloc_gb, peak_res_gb = _peak_gb(dev)
+    judge_peak_alloc_gb, _ = _peak_gb(judge_dev)
 
     report = {
         "device": str(dev),
@@ -250,13 +246,50 @@ def run_bench(
         "upstream_assets_sha256": assets_sha256(),
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "bench_report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    _atomic_write(out_dir / "bench_report.json", json.dumps(report, indent=2))
     return report
 
 
 # ---------------------------------------------------------------------------
 # Gate A: Judge Calibration, Trap Rejection, C_struct ROC & Sigma Sweep
 # ---------------------------------------------------------------------------
+
+
+def _write_blind_board(out_dir, stem, title, intro, cards, answer_key, report):
+    page_title, heading = title
+    suffix = "human_audit" if stem == "gate_a" else "visual_board"
+    html = (
+        f"<!doctype html><html><head><meta charset='utf-8'><title>{page_title}</title>"
+        "<style>body{font-family:sans-serif;max-width:980px;margin:24px auto;background:#111;color:#eee;}"
+        ".card{background:#1c1c1c;padding:16px;margin:18px 0;border-radius:8px;}"
+        "img{max-width:100%;image-rendering:pixelated;border:1px solid #444;}</style></head><body>"
+        f"<h1>{heading}</h1>{intro}" + "\n".join(cards) + "</body></html>"
+    )
+    _atomic_write(out_dir / f"{stem}_report.json", json.dumps(report, indent=2))
+    _atomic_write(out_dir / f"{stem}_answer_key.json", json.dumps(answer_key, indent=2))
+    _atomic_write(out_dir / f"{stem}_{suffix}.html", html)
+
+
+def _blind_card(x, feature, pixel, roi, rng, uid, title, prompt, mode):
+    panels = [("feature_only", feature), ("pixel_plus", pixel)]
+    if rng.random() < 0.5:
+        panels.reverse()
+    (left, a), (right, b) = panels
+    canvas = build_diff_zoom_canvas(x, a, b, roi, draw_roi_outline=True)
+    card = (
+        f"<div class='card'><h3>{title}</h3>"
+        f"<p>{get_prompt(prompt, mode)}</p>"
+        f"<img src='{_pil_to_data_uri(canvas)}' alt='{uid}'/>"
+        f"<p>Matched ROI crop ({_zoom(x, roi)} relative to full panel)</p></div>"
+    )
+    return card, left, right
+
+
+def _gate_scene(item, crop_size, dev, cache, backbone):
+    x = load_image_tensor(item.input_path, crop_size=crop_size, device=dev)
+    e = cache["prototypes"][item.prompt_key].to(dev).unsqueeze(0)
+    y0 = backbone(x, e).clamp(0, 1)
+    return x, e, y0, compute_input_fixed_roi_bank(x, y0)[0]
 
 
 def _make_gate_a_traps(
@@ -334,20 +367,15 @@ def run_gate_a(
     items, task_counts = stratified_select(load_manifest(manifest_csv, split="dev"), limit, seed)
     if not items:
         raise ValueError("No dev items found in manifest for Gate A")
-    cache = load_text_cache(text_cache_path)
-
-    backbone = load_frozen_instructir(device=dev)
-    steered = SteeredInstructIR(backbone, cache["V_svd"]).to(dev)
-    judge = _make_judge(mock_judge, model_id, str(dev), judge_mode, judge_device)
+    cache, backbone, steered, judge, _ = _load_gate_models(
+        text_cache_path, dev, mock_judge, model_id, judge_mode, judge_device
+    )
     rng_np = np.random.default_rng(seed)
 
     trap_stats: Dict[str, Dict[str, float]] = {}
-    all_decisive = 0
-    all_consistent = 0
     pos_biases: List[float] = []
     w_pairs: List[float] = []
     identical_zero_ok = 0
-    identical_total = 0
 
     # C_struct ROC collection
     benign_s_ms: Dict[str, List[float]] = {}
@@ -360,15 +388,10 @@ def run_gate_a(
     human_answer_key: List[Dict[str, object]] = []
 
     for idx, item in enumerate(items):
-        x = load_image_tensor(item.input_path, crop_size=crop_size, device=dev)
-        e = cache["prototypes"][item.prompt_key].to(dev).unsqueeze(0)
-        y0 = backbone(x, e).clamp(0.0, 1.0)
-        roi_bank = compute_input_fixed_roi_bank(x, y0)
-        roi = roi_bank[0]
+        x, e, y0, roi = _gate_scene(item, crop_size, dev, cache, backbone)
 
         # Regime 1: identical pair check
         rec_id = judge.duel(x, y0, y0, roi, "qual", y0=y0)
-        identical_total += 1
         if rec_id.m_vlm == 0.0 and rec_id.skipped_identical:
             identical_zero_ok += 1
 
@@ -384,10 +407,8 @@ def run_gate_a(
                 st["correct"] += 1
             if rec.decisive:
                 st["decisive"] += 1
-                all_decisive += 1
                 if rec.swap_consistent:
                     st["consistent"] += 1
-                    all_consistent += 1
             st["margin_sum"] += rec.m_vlm
             pos_biases.append(abs(rec.pos_bias_raw))
             w_pairs.append(rec.w_pair)
@@ -398,7 +419,7 @@ def run_gate_a(
             benign_s_ms.setdefault(bname, []).append(float(ssim_structure_ms(b_img, y0).item()))
 
         # Regimes 7-8: subtle internal-vs-pixel pair & 3-cycle transitivity on first 16 scenes
-        if idx < min(len(items), 16):
+        if idx < 16:
             g_torch = torch.Generator(device="cpu").manual_seed(seed + idx)
             a_int = torch.empty((1, D_INTERNAL)).uniform_(-0.55, 0.55, generator=g_torch).to(dev)
             a_pix = torch.empty((1, D_PIXEL_PLUS)).uniform_(-0.55, 0.55, generator=g_torch).to(dev)
@@ -415,29 +436,15 @@ def run_gate_a(
                 if min(margins) > 0 or max(margins) < 0:
                     cycles_found += 1
 
-            flip = bool(rng_np.random() < 0.5)
-            left_img, right_img = (y_pix, y_int) if flip else (y_int, y_pix)
-            left_lbl, right_lbl = ("pixel_plus", "feature_only") if flip else ("feature_only", "pixel_plus")
-            canvas = build_diff_zoom_canvas(x, left_img, right_img, roi, draw_roi_outline=True)
-            uri = _pil_to_data_uri(canvas)
-            pair_uid = f"gateA_pair_{idx:03d}"
-            human_answer_key.append(
-                {
-                    "pair_uid": pair_uid,
-                    "scene_id": item.scene_id,
-                    "task": item.task,
-                    "prompt_key": pkey,
-                    "left": left_lbl,
-                    "right": right_lbl,
-                    "vlm_margin_left_minus_right": float(-r_ip.m_vlm if flip else r_ip.m_vlm),
-                }
-            )
-            human_rows_html.append(
-                f"<div class='card'><h3>{pair_uid} | Prompt: <code>{pkey}</code></h3>"
-                f"<p>{get_prompt(pkey, judge_mode)}</p>"
-                f"<img src='{uri}' alt='{pair_uid}'/>"
-                f"<p>Matched ROI crop ({_zoom(x, roi)} relative to full panel)</p></div>"
-            )
+            uid = f"gateA_pair_{idx:03d}"
+            title = f"{uid} | Prompt: <code>{pkey}</code>"
+            card, left, right = _blind_card(x, y_int, y_pix, roi, rng_np, uid, title, pkey, judge_mode)
+            human_rows_html.append(card)
+            human_answer_key.append(dict(
+                pair_uid=uid, scene_id=item.scene_id, task=item.task, prompt_key=pkey,
+                left=left, right=right,
+                vlm_margin_left_minus_right=float(r_ip.m_vlm if left == "feature_only" else -r_ip.m_vlm),
+            ))
 
     # Sigma discernibility & reward-scale RMS calibration sweep across 3 action groups
     sigmas = (0.04, 0.08, 0.12, 0.18, 0.25)
@@ -455,10 +462,7 @@ def run_gate_a(
             p99_diffs, safe_abs = [], []
             observations = {axis: [] for axis in axes}
             for s_idx, item in enumerate(sigma_items):
-                x = load_image_tensor(item.input_path, crop_size=crop_size, device=dev)
-                e = cache["prototypes"][item.prompt_key].to(dev).unsqueeze(0)
-                y0 = backbone(x, e).clamp(0.0, 1.0)
-                roi = compute_input_fixed_roi_bank(x, y0)[0]
+                x, e, y0, roi = _gate_scene(item, crop_size, dev, cache, backbone)
                 x0, yt, x1, yb = roi
 
                 g_t = torch.Generator(device="cpu").manual_seed(seed * 100 + s_idx)
@@ -501,8 +505,11 @@ def run_gate_a(
                 }
 
     # Summarize trap accuracy and C_struct ROC table
-    total_traps = sum(int(v["n"]) for v in trap_stats.values())
-    total_correct = sum(int(v["correct"]) for v in trap_stats.values())
+    def trap_total(key):
+        return sum(int(v[key]) for v in trap_stats.values())
+
+    total_traps, total_correct = trap_total("n"), trap_total("correct")
+    all_decisive, all_consistent = trap_total("decisive"), trap_total("consistent")
     trap_acc = float(total_correct / max(1, total_traps))
     swap_cons = all_consistent / all_decisive if all_decisive else None
     mean_pos_bias = float(np.mean(pos_biases)) if pos_biases else 0.0
@@ -522,7 +529,7 @@ def run_gate_a(
     # Provisional 4-tier verdict
     coverage = all_decisive / max(1, total_traps)
     if (trap_acc >= 0.85 and swap_cons is not None and swap_cons >= 0.85 and mean_pos_bias < 0.10
-            and identical_zero_ok == identical_total and mean_w_pair >= 0.70 and coverage >= 0.50):
+            and identical_zero_ok == len(items) and mean_w_pair >= 0.70 and coverage >= 0.50):
         tier = "A0_PASS_AUTO_PENDING_HUMAN_70PCT"
     elif trap_acc >= 0.75:
         tier = "A1_CALIBRATE_CANVAS_AND_MARGIN"
@@ -539,7 +546,7 @@ def run_gate_a(
         "task_counts": task_counts,
         "total_vlm_directional_calls": judge.total_directional_calls,
         "total_skipped_identical": judge.total_skipped_identical,
-        "identical_pair_exact_zero_rate": float(identical_zero_ok / max(1, identical_total)),
+        "identical_pair_exact_zero_rate": float(identical_zero_ok / max(1, len(items))),
         "overall_obvious_trap_accuracy": trap_acc,
         "decisive_swap_consistency": swap_cons,
         "mean_abs_position_bias": mean_pos_bias,
@@ -572,20 +579,12 @@ def run_gate_a(
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "gate_a_report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
-    (out_dir / "gate_a_answer_key.json").write_text(json.dumps(human_answer_key, indent=2), encoding="utf8")
-    html = (
-        "<!doctype html><html><head><meta charset='utf-8'><title>Gate A Blind Human Audit</title>"
-        "<style>body{font-family:sans-serif;max-width:980px;margin:24px auto;background:#111;color:#eee;}"
-        ".card{background:#1c1c1c;padding:16px;margin:18px 0;border-radius:8px;}"
-        "img{max-width:100%;image-rendering:pixelated;border:1px solid #444;}</style></head><body>"
-        "<h1>Gate A Blind Human Audit Board</h1>"
+    _write_blind_board(
+        out_dir, "gate_a", ("Gate A Blind Human Audit", "Gate A Blind Human Audit Board"),
         "<p>For each item, choose Left (A), Right (B), or Tie according to the prompt. "
-        "Labels are hidden in gate_a_answer_key.json.</p>"
-        + "\n".join(human_rows_html)
-        + "</body></html>"
+        "Labels are hidden in gate_a_answer_key.json.</p>",
+        human_rows_html, human_answer_key, report,
     )
-    (out_dir / "gate_a_human_audit.html").write_text(html, encoding="utf8")
     return report
 
 
@@ -613,17 +612,12 @@ def select_balanced_8_survivors(
         return list(range(N))
 
     chosen: List[int] = [0]  # 1. exact zero action
-    used = {0}
-
     def add_best(order: Sequence[int], count: int) -> None:
-        added = 0
         for idx in order:
-            ii = int(idx)
-            if ii not in used:
-                chosen.append(ii)
-                used.add(ii)
-                added += 1
-                if added >= count:
+            if idx not in chosen:
+                chosen.append(int(idx))
+                count -= 1
+                if not count:
                     break
 
     # 2. Top-2 target-conditioned deterministic
@@ -635,7 +629,7 @@ def select_balanced_8_survivors(
         best_idx = -1
         best_dist = -1.0
         for i in range(N):
-            if i in used:
+            if i in chosen:
                 continue
             dists = [float(np.linalg.norm(deltas_mat[i] - deltas_mat[c])) for c in chosen]
             min_d = min(dists)
@@ -644,16 +638,15 @@ def select_balanced_8_survivors(
                 best_idx = i
         if best_idx >= 0:
             chosen.append(best_idx)
-            used.add(best_idx)
 
     # 4. 2 uniform random survivors
-    rem = [i for i in range(N) if i not in used]
+    rem = [i for i in range(N) if i not in chosen]
     rng.shuffle(rem)
     add_best(rem, 2)
 
     # 5. 1 independent structure/quality candidate among visibly moved candidates
     moved_order = sorted(
-        [i for i in range(N) if i not in used],
+        [i for i in range(N) if i not in chosen],
         key=lambda i: (float(np.linalg.norm(deltas_mat[i])) >= 0.05, float(s_ms_scores[i])),
         reverse=True,
     )
@@ -706,45 +699,47 @@ def _evaluate_family_pool(
     """Generate N matched-budget candidate outputs (index 0 is always exact y0)."""
     dev = x.device
     rng = torch.Generator(device="cpu").manual_seed(seed)
-    imgs: List[torch.Tensor] = [y0]
     if family == "b1":
         b1 = classical_b1_candidates(x, y0, n_samples=n_candidates, seed=seed)
         return [c["image"].to(dev) for c in b1]
 
+    def samples(dim):
+        return _sample_candidates_uniform(dim, n_candidates, rng).to(dev).split(1)[1:]
+
     if family == "pixel_only":
-        acts = _sample_candidates_uniform(D_PIXEL_MIN, n_candidates, rng).to(dev)
-        for i in range(1, n_candidates):
-            imgs.append(apply_pixel_only_3(y0, acts[i : i + 1]).clamp(0.0, 1.0))
-        return imgs
-
+        return [y0, *(apply_pixel_only_3(y0, a).clamp(0, 1) for a in samples(D_PIXEL_MIN))]
     if family == "pixel_plus":
-        acts = _sample_candidates_uniform(D_PIXEL_PLUS, n_candidates, rng).to(dev)
-        for i in range(1, n_candidates):
-            imgs.append(apply_pixel_only_plus_11(x, y0, acts[i : i + 1]).clamp(0.0, 1.0))
-        return imgs
+        return [y0, *(apply_pixel_only_plus_11(x, y0, a).clamp(0, 1) for a in samples(D_PIXEL_PLUS))]
 
-    if family in ("feature_only", "a_res_only", "a_hf_only", "a_txt_only"):
-        acts = _sample_candidates_uniform(D_INTERNAL, n_candidates, rng).to(dev)
-        if family == "a_res_only":
-            acts[:, 4:] = 0.0
-        elif family == "a_hf_only":
-            acts[:, 0:4] = 0.0
-            acts[:, 8:] = 0.0
-        elif family == "a_txt_only":
-            acts[:, 0:8] = 0.0
-        for i in range(1, n_candidates):
-            imgs.append(steered(x, e, acts[i : i + 1]).clamp(0.0, 1.0))
-        return imgs
+    active = {"a_res_only": (0, 4), "a_hf_only": (4, 8), "a_txt_only": (8, 11)}
+    if family not in (*active, "feature_only", "full"):
+        raise ValueError(f"Unknown family '{family}'")
+    acts = _sample_candidates_uniform(D_INTERNAL, n_candidates, rng).to(dev)
+    if family in active:
+        start, stop = active[family]
+        acts[:, :start] = 0
+        acts[:, stop:] = 0
+    pixel = samples(D_PIXEL_MIN) if family == "full" else None
+    imgs = [y0]
+    for i in range(1, n_candidates):
+        y = steered(x, e, acts[i : i + 1]).clamp(0, 1)
+        if pixel is not None:
+            y = apply_pixel_only_3(y, pixel[i - 1]).clamp(0, 1)
+        imgs.append(y)
+    return imgs
 
-    if family == "full":
-        acts_int = _sample_candidates_uniform(D_INTERNAL, n_candidates, rng).to(dev)
-        acts_pix = _sample_candidates_uniform(D_PIXEL_MIN, n_candidates, rng).to(dev)
-        for i in range(1, n_candidates):
-            yi = steered(x, e, acts_int[i : i + 1]).clamp(0.0, 1.0)
-            imgs.append(apply_pixel_only_3(yi, acts_pix[i : i + 1]).clamp(0.0, 1.0))
-        return imgs
 
-    raise ValueError(f"Unknown family '{family}'")
+def _effective_rank(singular_values, *, clip=True):
+    power = singular_values ** 2
+    total = power.sum()
+    if not total > 1e-12:
+        return 0.0
+    if clip:
+        p = np.clip(power / total, 1e-12, 1.0)
+        return float(np.exp(-np.sum(p * np.log(p))))
+    # B0 excludes zero modes and uses a dot product for entropy.
+    p = power[power > 0] / total
+    return float(np.exp(-p @ np.log(p)))
 
 
 @torch.no_grad()
@@ -760,7 +755,7 @@ def _reachability_summary(
     s_ms_all = []
     for im in imgs:
         d = normalized_deltas(im, x, y0)
-        deltas_all.append([float(d["clean"].item()), float(d["exp"].item()), float(d["atm"].item())])
+        deltas_all.append([float(d[axis].item()) for axis in AXIS_NAMES])
         sf = safety_penalty(im, y0)
         c_totals.append(float(sf["c_total"].item()))
         s_ms_all.append(float(sf["s_ms"].item()))
@@ -771,26 +766,16 @@ def _reachability_summary(
     safe_mask = C <= safe_thresh
     D_safe = D[safe_mask]
 
-    axis_names = ("clean", "exp", "atm")
-    ranges = {}
-    isolated = {}
-    for j, ax in enumerate(axis_names):
-        ranges[ax] = {"min": float(D_safe[:, j].min()), "max": float(D_safe[:, j].max())} if len(D_safe) else None
-        other = [k for k in range(3) if k != j]
-        iso_mask = (np.abs(D_safe[:, other]) <= 0.25).all(axis=1)
-        D_iso = D_safe[iso_mask]
-        isolated[ax] = {"min": float(D_iso[:, j].min()), "max": float(D_iso[:, j].max())} if len(D_iso) else None
+    def bounds(values):
+        return {"min": float(values.min()), "max": float(values.max())} if len(values) else None
 
-    # Effective rank of standardized output response matrix D_safe
-    sv = np.linalg.svd(D_safe - D_safe.mean(axis=0, keepdims=True), compute_uv=False) if len(D_safe) else np.array([])
-    p = sv * sv
-    p_sum = float(p.sum())
-    if p_sum > 1e-12:
-        pn = np.clip(p / p_sum, 1e-12, 1.0)
-        eff_rank = float(np.exp(-np.sum(pn * np.log(pn))))
-    else:
-        eff_rank = 0.0
+    ranges, isolated = {}, {}
+    for j, ax in enumerate(AXIS_NAMES):
+        ranges[ax] = bounds(D_safe[:, j])
+        mask = (np.abs(np.delete(D_safe, j, axis=1)) <= 0.25).all(axis=1)
+        isolated[ax] = bounds(D_safe[mask, j])
 
+    sv = np.linalg.svd(D_safe - D_safe.mean(0), compute_uv=False) if len(D_safe) else np.array([])
     return {
         "deltas": D,
         "c_total": C,
@@ -799,7 +784,7 @@ def _reachability_summary(
         "attainable_ranges": ranges,
         "isolated_ranges": isolated,
         "response_singular_values": sv.tolist() if len(sv) else None,
-        "response_effective_rank": eff_rank if len(D_safe) else None,
+        "response_effective_rank": _effective_rank(sv) if len(D_safe) else None,
     }
 
 
@@ -869,22 +854,18 @@ def run_gate_b(
     else:
         _atomic_write(meta, json.dumps(dict(fingerprint=fingerprint, config=config), indent=2))
     history = progress.read_text("utf8") if progress.exists() else ""
-    completed = [json.loads(line) for line in history.splitlines()]
+    completed = [json.loads(line) for line in history.splitlines() if line.strip()]
+    if history and not history.endswith("\n"):
+        history += "\n"
     if [row["id"] for row in completed] != [it.id for it in items[:len(completed)]]:
         raise ValueError("Invalid Gate B checkpoint order")
-    cache = load_text_cache(text_cache_path)
-
-    backbone = load_frozen_instructir(device=dev)
-    steered = SteeredInstructIR(backbone, cache["V_svd"]).to(dev)
-    judge = _make_judge(mock_judge, model_id, str(dev), judge_mode, judge_device)
+    cache, backbone, steered, judge, _ = _load_gate_models(
+        text_cache_path, dev, mock_judge, model_id, judge_mode, judge_device
+    )
     bracket_ties = 0
 
     # 3 primary single-axis test preferences covering all 3 control axes
-    pref_specs: List[Tuple[str, Tuple[float, float, float], str]] = [
-        ("clean_+", (1.0, 0.0, 0.0), "clean_+"),
-        ("exp_+", (0.0, 1.0, 0.0), "exp_+"),
-        ("atm_+", (0.0, 0.0, 1.0), "atm_+"),
-    ]
+    pref_specs = (("clean_+", (1., 0., 0.)), ("exp_+", (0., 1., 0.)), ("atm_+", (0., 0., 1.)))
     probe_families = ("a_res_only", "a_hf_only", "a_txt_only", "feature_only", "pixel_only", "pixel_plus", "b1", "full")
     tournament_families = ("feature_only", "pixel_plus", "pixel_only", "b1", "full")
 
@@ -897,13 +878,14 @@ def run_gate_b(
         fam: {"eff_rank": [], "safe_frac": [], "clean_span": [], "exp_span": [], "atm_span": []}
         for fam in probe_families
     }
-    matchups: Dict[str, Dict[str, int]] = {
-        "feature_vs_pixel_plus": {"win": 0, "tie": 0, "loss": 0},
-        "feature_vs_pixel_only": {"win": 0, "tie": 0, "loss": 0},
-        "feature_vs_b1": {"win": 0, "tie": 0, "loss": 0},
-        "feature_vs_frozen": {"win": 0, "tie": 0, "loss": 0},
-        "full_vs_feature": {"win": 0, "tie": 0, "loss": 0},
+    comparisons = {
+        "feature_vs_pixel_plus": ("feature_only", "pixel_plus"),
+        "feature_vs_pixel_only": ("feature_only", "pixel_only"),
+        "feature_vs_b1": ("feature_only", "b1"),
+        "feature_vs_frozen": ("feature_only", "frozen"),
+        "full_vs_feature": ("full", "feature_only"),
     }
+    matchups = {k: dict(win=0, tie=0, loss=0) for k in comparisons}
     matchup_margins: Dict[str, List[float]] = {k: [] for k in matchups}
 
     unscreened_audit_records: List[Dict[str, object]] = []
@@ -912,12 +894,8 @@ def run_gate_b(
 
     def record_match(key: str, margin: float) -> None:
         matchup_margins[key].append(margin)
-        if margin > 0.05:
-            matchups[key]["win"] += 1
-        elif margin < -0.05:
-            matchups[key]["loss"] += 1
-        else:
-            matchups[key]["tie"] += 1
+        result = "win" if margin > 0.05 else "loss" if margin < -0.05 else "tie"
+        matchups[key][result] += 1
 
     for row in completed:
         for fam, metrics in row["reach"].items():
@@ -933,16 +911,11 @@ def run_gate_b(
         judge.total_skipped_identical = row["skipped"]
         bracket_ties = row["ties"]
 
-    for s_idx, item in enumerate(items):
-        if s_idx < len(completed):
-            continue
+    for s_idx, item in enumerate(items[len(completed):], start=len(completed)):
         rng_np = np.random.default_rng(seed + s_idx)
         card_start = len(board_cards)
         audit_start = len(unscreened_audit_records)
-        x = load_image_tensor(item.input_path, crop_size=crop_size, device=dev)
-        e = cache["prototypes"][item.prompt_key].to(dev).unsqueeze(0)
-        y0 = backbone(x, e).clamp(0.0, 1.0)
-        roi = compute_input_fixed_roi_bank(x, y0)[0]
+        x, e, y0, roi = _gate_scene(item, crop_size, dev, cache, backbone)
 
         # Generate candidate pools & reachability stats for every family once per scene
         pools: Dict[str, List[torch.Tensor]] = {}
@@ -962,7 +935,7 @@ def run_gate_b(
                 stats[fam] = st
 
         # Balanced 8-survivor tournament per preference
-        for p_idx, (pref_name, u_vec, pkey) in enumerate(pref_specs):
+        for p_idx, (pkey, u_vec) in enumerate(pref_specs):
             u_t = torch.tensor([u_vec], device=dev, dtype=torch.float32)
             winners: Dict[str, int] = {}
             survivors_map: Dict[str, List[int]] = {}
@@ -972,59 +945,29 @@ def run_gate_b(
                     [float(r_target_reward(im, x, y0, u_t)["r_target"].item()) for im in imgs],
                     dtype=np.float64,
                 )
-                surv = select_balanced_8_survivors(
-                    stats[fam]["deltas"],
-                    r_tgt,
-                    stats[fam]["c_total"],
-                    stats[fam]["s_ms"],
-                    rng_np,
-                )
+                st = stats[fam]
+                surv = select_balanced_8_survivors(st["deltas"], r_tgt, st["c_total"], st["s_ms"], rng_np)
                 survivors_map[fam] = surv
                 winners[fam], ties = _single_elimination_winner(surv, imgs, x, y0, roi, pkey, judge, rng_np)
                 bracket_ties += ties
 
-            y_feat = pools["feature_only"][winners["feature_only"]]
-            y_pp = pools["pixel_plus"][winners["pixel_plus"]]
-            y_po = pools["pixel_only"][winners["pixel_only"]]
-            y_b1 = pools["b1"][winners["b1"]]
-            y_full = pools["full"][winners["full"]]
-
-            m_fp = judge.duel(x, y_feat, y_pp, roi, pkey, y0=y0).m_vlm
-            m_fo = judge.duel(x, y_feat, y_po, roi, pkey, y0=y0).m_vlm
-            m_fb = judge.duel(x, y_feat, y_b1, roi, pkey, y0=y0).m_vlm
-            m_f0 = judge.duel(x, y_feat, y0, roi, pkey, y0=y0).m_vlm
-            m_uf = judge.duel(x, y_full, y_feat, roi, pkey, y0=y0).m_vlm
-
-            record_match("feature_vs_pixel_plus", m_fp)
-            record_match("feature_vs_pixel_only", m_fo)
-            record_match("feature_vs_b1", m_fb)
-            record_match("feature_vs_frozen", m_f0)
-            record_match("full_vs_feature", m_uf)
+            selected = {fam: pools[fam][idx] for fam, idx in winners.items()}
+            y_feat, y_pp = selected["feature_only"], selected["pixel_plus"]
+            selected["frozen"] = y0
+            for key, (left, right) in comparisons.items():
+                record_match(key, judge.duel(x, selected[left], selected[right], roi, pkey, y0=y0).m_vlm)
+            m_fp = matchup_margins["feature_vs_pixel_plus"][-1]
 
             # Blind human visual board card (feature_only vs pixel_plus)
             if len(board_cards) < 36:
-                flip = bool(rng_np.random() < 0.5)
-                left_img, right_img = (y_pp, y_feat) if flip else (y_feat, y_pp)
-                left_lbl, right_lbl = ("pixel_plus", "feature_only") if flip else ("feature_only", "pixel_plus")
-                canvas = build_diff_zoom_canvas(x, left_img, right_img, roi, draw_roi_outline=True)
-                uid = f"gateB_{s_idx:02d}_{pref_name}"
-                board_answer_key.append(
-                    {
-                        "uid": uid,
-                        "scene_id": item.scene_id,
-                        "task": item.task,
-                        "preference": pref_name,
-                        "left": left_lbl,
-                        "right": right_lbl,
-                        "vlm_margin_feature_minus_pixel_plus": float(m_fp),
-                    }
-                )
-                board_cards.append(
-                    f"<div class='card'><h3>{uid} ({item.task}) | Target: <code>{pref_name}</code></h3>"
-                    f"<p>{get_prompt(pkey, judge_mode)}</p>"
-                    f"<img src='{_pil_to_data_uri(canvas)}' alt='{uid}'/>"
-                    f"<p>Matched ROI crop ({_zoom(x, roi)} relative to full panel)</p></div>"
-                )
+                uid = f"gateB_{s_idx:02d}_{pkey}"
+                title = f"{uid} ({item.task}) | Target: <code>{pkey}</code>"
+                card, left, right = _blind_card(x, y_feat, y_pp, roi, rng_np, uid, title, pkey, judge_mode)
+                board_cards.append(card)
+                board_answer_key.append(dict(
+                    uid=uid, scene_id=item.scene_id, task=item.task, preference=pkey,
+                    left=left, right=right, vlm_margin_feature_minus_pixel_plus=float(m_fp),
+                ))
 
             # Unscreened full-pool audit on stratified scenes (first preference per scene)
             if item.id in audit_ids and p_idx == 0:
@@ -1034,11 +977,10 @@ def run_gate_b(
                     for i in range(1, len(pools[fam])):
                         scores.append(judge.duel(x, pools[fam][i], y0, roi, pkey, y0=y0).m_vlm)
                     sc_arr = np.array(scores, dtype=np.float64)
-                    top3 = set(int(i) for i in np.argsort(-sc_arr)[:3])
-                    surv_set = set(survivors_map[fam])
-                    recall_top3 = float(len(top3 & surv_set) / max(1, len(top3)))
-                    unscr[fam] = _audit_scores(sc_arr, survivors_map[fam], winners[fam])
-                    unscr[fam]["top3_recall"] = recall_top3
+                    surv = survivors_map[fam]
+                    unscr[fam] = _audit_scores(sc_arr, surv, winners[fam])
+                    top3 = set(np.argsort(-sc_arr)[:3])
+                    unscr[fam]["top3_recall"] = len(top3.intersection(surv)) / max(1, len(top3))
 
                 def compare(field):
                     return _fixed_winner(unscr["feature_only"][field] - unscr["pixel_plus"][field])
@@ -1048,14 +990,13 @@ def run_gate_b(
                 unscreened_audit_records.append(
                     {
                         "scene_id": item.scene_id,
-                        "preference": pref_name,
+                        "preference": pkey,
                         "screened_winner": screened_winner,
                         "unscreened_winner": unscreened_winner,
                         "direct_pairwise_winner": _fixed_winner(m_fp),
                         "direct_vs_unscreened_flipped": _fixed_winner(m_fp) != unscreened_winner,
                         "winner_flipped": screened_winner != unscreened_winner,
-                        "feature_only": unscr["feature_only"],
-                        "pixel_plus": unscr["pixel_plus"],
+                        **unscr,
                     }
                 )
 
@@ -1134,18 +1075,10 @@ def run_gate_b(
     }
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "gate_b_report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
-    (out_dir / "gate_b_answer_key.json").write_text(json.dumps(board_answer_key, indent=2), encoding="utf8")
-    html = (
-        "<!doctype html><html><head><meta charset='utf-8'><title>Gate B Blind Visual Board</title>"
-        "<style>body{font-family:sans-serif;max-width:980px;margin:24px auto;background:#111;color:#eee;}"
-        ".card{background:#1c1c1c;padding:16px;margin:18px 0;border-radius:8px;}"
-        "img{max-width:100%;image-rendering:pixelated;border:1px solid #444;}</style></head><body>"
-        "<h1>Gate B Blind Visual Comparison Board (Feature-only vs Pixel-only+)</h1>"
+    _write_blind_board(
+        out_dir, "gate_b", ("Gate B Blind Visual Board", "Gate B Blind Visual Comparison Board (Feature-only vs Pixel-only+)"),
         "<p>Each card shows full image with unified ROI box (top) and nearest-neighbor ROI crop (bottom). "
-        "Left/Right identities are randomized and stored in gate_b_answer_key.json.</p>"
-        + "\n".join(board_cards)
-        + "</body></html>"
+        "Left/Right identities are randomized and stored in gate_b_answer_key.json.</p>",
+        board_cards, board_answer_key, report,
     )
-    (out_dir / "gate_b_visual_board.html").write_text(html, encoding="utf8")
     return report

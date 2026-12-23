@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 from .data import tensor_to_pil
 from .metrics import r_target_reward, safety_penalty
-from .pixels import rgb_to_ycbcr
+from .pixels import _luma_grad, rgb_to_luma
 
 # Exact 7 short prompts (never multiply quality prompts by sign(u_d) == -1!)
 PROMPTS: Dict[str, str] = {
@@ -134,17 +134,19 @@ def compute_input_fixed_roi_bank(
     b_res = best_box(res_map)
 
     # Box 1: darkest non-clipped shadow region (prefer Y in [0.02, 0.25])
-    yx, _, _ = rgb_to_ycbcr(xc)
+    yx = rgb_to_luma(xc)
     shadow_score = (1.0 - yx) * (yx > 0.015).float()
     b_dark = best_box(shadow_score)
 
     # Box 2: highest local gradient texture in y0
-    yy, _, _ = rgb_to_ycbcr(y0c)
-    gx = F.pad(yy[:, :, :, 1:] - yy[:, :, :, :-1], (0, 1, 0, 0), mode="replicate").abs() if yy.shape[-1] > 1 else torch.zeros_like(yy)
-    gy = F.pad(yy[:, :, 1:, :] - yy[:, :, :-1, :], (0, 0, 0, 1), mode="replicate").abs() if yy.shape[-2] > 1 else torch.zeros_like(yy)
-    b_tex = best_box(gx + gy)
+    gx, gy = _luma_grad(rgb_to_luma(y0c))
+    b_tex = best_box(gx.abs() + gy.abs())
 
     return [b_res, b_dark, b_tex]
+
+
+def _panels(im, roi, size):
+    return im.resize(size, Image.BICUBIC), im.crop(roi).resize(size, Image.NEAREST)
 
 
 def build_diff_zoom_canvas(
@@ -169,7 +171,7 @@ def build_diff_zoom_canvas(
     canvas = Image.new("RGB", (panel_w * 3, panel_h * 2), (0, 0, 0))
 
     for col, im in enumerate(imgs):
-        full_panel = im.resize((panel_w, panel_h), Image.BICUBIC)
+        full_panel, crop = _panels(im, roi_box, (panel_w, panel_h))
         if draw_roi_outline:
             sx = panel_w / float(im.width)
             sy = panel_h / float(im.height)
@@ -179,7 +181,6 @@ def build_diff_zoom_canvas(
                 outline=(255, 48, 48),
                 width=2,
             )
-        crop = im.crop((x0, y0, x1, y1)).resize((panel_w, panel_h), Image.NEAREST)
         canvas.paste(full_panel, (col * panel_w, 0))
         canvas.paste(crop, (col * panel_w, panel_h))
     return canvas
@@ -193,12 +194,9 @@ def build_multi_images(
     panel_size: int = 252,
 ) -> List[Image.Image]:
     """Build separate Input, A, B images (28-aligned) for multi-image VLM mode comparison."""
-    x0, y0, x1, y1 = roi_box
     out = []
     for t in (x, cand_a, cand_b):
-        im = tensor_to_pil(t)
-        top = im.resize((panel_size, panel_size), Image.BICUBIC)
-        bot = im.crop((x0, y0, x1, y1)).resize((panel_size, panel_size), Image.NEAREST)
+        top, bot = _panels(tensor_to_pil(t), roi_box, (panel_size, panel_size))
         stacked = Image.new("RGB", (panel_size, panel_size * 2))
         stacked.paste(top, (0, 0))
         stacked.paste(bot, (0, panel_size))
@@ -227,8 +225,7 @@ def compute_swap_antisymmetric_margin(
         w_mass = float(torch.exp(log_p_full[idx]).sum().item())
         # Stable restricted probabilities via log_softmax on [A, B, T] directly
         q = F.softmax(z[idx], dim=-1)
-        qa, qb, qt = float(q[0].item()), float(q[1].item()), float(q[2].item())
-        return qa, qb, qt, w_mass
+        return (*q.tolist(), w_mass)
 
     qa1, qb1, qt1, w1 = side(logits_fwd)
     qa2, qb2, qt2, w2 = side(logits_rev)
@@ -301,6 +298,13 @@ class BasePairwiseJudge:
         qb = (b.detach().float().clamp(0.0, 1.0) * 255.0).round()
         return bool(torch.equal(qa, qb))
 
+    def _identical_record(self, **tokens):
+        self.total_skipped_identical += 1
+        return DuelRecord(
+            m_vlm=0.0, m_raw=0.0, s_fwd=0.0, s_rev=0.0, q_tie=1.0, w_pair=1.0,
+            pos_bias_raw=0.0, decisive=False, swap_consistent=True, skipped_identical=True, **tokens,
+        )
+
     def duel(
         self,
         x: torch.Tensor,
@@ -341,10 +345,12 @@ class QwenVLMJudge(BasePairwiseJudge):
         self.tau_high = tau_high
 
         self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            model_id,
-            torch_dtype=dtype,
-        ).to(self.device)
+        load = Qwen2_5_VLForConditionalGeneration.from_pretrained
+        try:
+            model = load(model_id, dtype=dtype)
+        except TypeError:
+            model = load(model_id, torch_dtype=dtype)
+        self.model = model.to(self.device)
         self.model.eval().requires_grad_(False)
         import inspect
 
@@ -391,12 +397,7 @@ class QwenVLMJudge(BasePairwiseJudge):
             texts.append(self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
             flat_images.extend(imgs)
 
-        inputs = self.processor(
-            text=texts,
-            images=flat_images,
-            padding=True,
-            return_tensors="pt",
-        )
+        inputs = self.processor(text=texts, images=flat_images, padding=True, return_tensors="pt")
         inputs = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
 
         kwargs = {"logits_to_keep": 1} if self._supports_logits_to_keep else {}
@@ -429,44 +430,20 @@ class QwenVLMJudge(BasePairwiseJudge):
         y0: Optional[torch.Tensor] = None,
     ) -> DuelRecord:
         if self._is_quantized_identical(cand_a, cand_b):
-            self.total_skipped_identical += 1
-            return DuelRecord(
-                m_vlm=0.0,
-                m_raw=0.0,
-                s_fwd=0.0,
-                s_rev=0.0,
-                q_tie=1.0,
-                w_pair=1.0,
-                pos_bias_raw=0.0,
-                decisive=False,
-                swap_consistent=True,
-                skipped_identical=True,
-            )
+            return self._identical_record()
 
         prompt_text = get_prompt(prompt_key, self.mode)
-        if self.mode == "packed":
-            img_fwd = [build_diff_zoom_canvas(x, cand_a, cand_b, roi_box, self.canvas_w, self.canvas_h)]
-            img_rev = [build_diff_zoom_canvas(x, cand_b, cand_a, roi_box, self.canvas_w, self.canvas_h)]
-        else:
-            img_fwd = build_multi_images(x, cand_a, cand_b, roi_box)
-            img_rev = build_multi_images(x, cand_b, cand_a, roi_box)
 
-        logits, meta = self._score_batch_directions([img_fwd, img_rev], prompt_text)
-        res = compute_swap_antisymmetric_margin(
-            logits[0],
-            logits[1],
-            self.token_ids,
-            tau_low=self.tau_low,
-            tau_high=self.tau_high,
-        )
+        def images(first, second):
+            if self.mode == "packed":
+                return [build_diff_zoom_canvas(x, first, second, roi_box, self.canvas_w, self.canvas_h)]
+            return build_multi_images(x, first, second, roi_box)
+
+        directions = [images(cand_a, cand_b), images(cand_b, cand_a)]
+        logits, meta = self._score_batch_directions(directions, prompt_text)
+        res = compute_swap_antisymmetric_margin(logits[0], logits[1], self.token_ids, self.tau_low, self.tau_high)
         return DuelRecord(
-            m_vlm=res["m_vlm"],
-            m_raw=res["m_raw"],
-            s_fwd=res["s_fwd"],
-            s_rev=res["s_rev"],
-            q_tie=res["q_tie"],
-            w_pair=res["w_pair"],
-            pos_bias_raw=res["pos_bias_raw"],
+            **{k: res[k] for k in ("m_vlm", "m_raw", "s_fwd", "s_rev", "q_tie", "w_pair", "pos_bias_raw")},
             raw_decisive=bool(res["raw_decisive"]),
             abstained=bool(res["abstained"]),
             decisive=bool(res["decisive"] > 0.5),
@@ -480,9 +457,6 @@ class QwenVLMJudge(BasePairwiseJudge):
 
 class MockJudge(BasePairwiseJudge):
     """Deterministic local dry-run judge for CI/laptop smoke tests (NEVER used for scientific claims)."""
-
-    def __init__(self, mode: str = "packed") -> None:
-        super().__init__(mode=mode)
 
     def _utility(self, x: torch.Tensor, y: torch.Tensor, y0: torch.Tensor, prompt_key: str) -> float:
         safe = safety_penalty(y, y0)
@@ -508,8 +482,7 @@ class MockJudge(BasePairwiseJudge):
         y0: Optional[torch.Tensor] = None,
     ) -> DuelRecord:
         if self._is_quantized_identical(cand_a, cand_b):
-            self.total_skipped_identical += 1
-            return DuelRecord(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, False, True, True, 234, 340, None)
+            return self._identical_record(n_visual_tokens=234, n_total_tokens=340)
         ref = y0 if y0 is not None else x
         ua = self._utility(x, cand_a, ref, prompt_key)
         ub = self._utility(x, cand_b, ref, prompt_key)
@@ -517,10 +490,7 @@ class MockJudge(BasePairwiseJudge):
         m = math.tanh(2.5 * (ua - ub))
         decisive = abs(m) > 0.05
         return DuelRecord(
-            m_vlm=m,
-            m_raw=m,
-            s_fwd=m,
-            s_rev=m,
+            m_vlm=m, m_raw=m, s_fwd=m, s_rev=m,
             q_tie=max(0.0, 1.0 - abs(m)),
             w_pair=1.0,
             pos_bias_raw=0.0,

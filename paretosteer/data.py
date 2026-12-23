@@ -19,6 +19,26 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 VALID_SPLITS = {"dev", "confirm"}
 REQUIRED_COLUMNS = ("id", "scene_id", "task", "split", "input_path", "prompt_key")
 
+_GT_TARGET_TOKENS = {"gt", "gts", "target", "targets", "high", "clean", "sharp", "groundtruth"}
+
+
+def _has_gt_token(component: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", component.lower())
+    return any(t in _GT_TARGET_TOKENS for t in tokens) or ("ground", "truth") in zip(tokens, tokens[1:])
+
+
+def _is_gt_target_path(raw_path: Path, resolved: Path, base_dir: Path) -> bool:
+    for path in (raw_path, resolved):
+        if _has_gt_token(path.stem):
+            return True
+        # Ignore ancestors of the dataset, but inspect all parents of external targets.
+        if path.is_absolute() and path.is_relative_to(base_dir):
+            path = path.relative_to(base_dir)
+        if any(_has_gt_token(part) for part in path.parent.parts):
+            return True
+    return False
+
+
 # Official evaluation benchmark tokens strictly forbidden in GT-free training/dev allowlist.
 # Checked against path components (case-insensitive) to prevent accidental provenance leaks.
 FORBIDDEN_BENCHMARK_TOKENS: Tuple[str, ...] = (
@@ -71,14 +91,14 @@ def load_manifest(
     """Load strictly input-only manifest with hard scene-ID split isolation & provenance guard."""
     csv_path = Path(csv_path).resolve()
     base_dir = csv_path.parent
-    with csv_path.open("r", encoding="utf8", newline="") as f:
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames is None:
             raise ValueError(f"Empty manifest: {csv_path}")
         columns = [col.strip().lower() for col in reader.fieldnames]
         if len(set(columns)) != len(columns):
             raise ValueError("Duplicate manifest columns")
-        if set(columns) & {"gt", "gt_path", "ground_truth", "target", "clean", "high", "sharp"}:
+        if set(columns) & (_GT_TARGET_TOKENS | {"gt_path", "ground_truth"}):
             raise ValueError("GT columns are strictly prohibited")
         if set(columns) != set(REQUIRED_COLUMNS):
             raise ValueError(f"Expected exactly {REQUIRED_COLUMNS}")
@@ -93,12 +113,7 @@ def load_manifest(
     for row_idx, r in enumerate(rows, start=2):
         if None in r or None in r.values():
             raise ValueError(f"Malformed row {row_idx}")
-        item_id = r["id"].strip()
-        scene_id = r["scene_id"].strip()
-        task = r["task"].strip()
-        sp = r["split"].strip()
-        raw_path = r["input_path"].strip()
-        prompt_key = r["prompt_key"].strip()
+        item_id, scene_id, task, sp, raw_path, prompt_key = (r[key].strip() for key in REQUIRED_COLUMNS)
 
         if not item_id or item_id in seen_ids:
             raise ValueError(f"Row {row_idx}: duplicate or empty id '{item_id}'")
@@ -121,7 +136,9 @@ def load_manifest(
         scene_splits[scene_id] = sp
 
         p = Path(raw_path)
-        resolved = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+        resolved = (base_dir / p).resolve()
+        if _is_gt_target_path(p, resolved, base_dir):
+            raise ValueError(f"Row {row_idx}: GT target path is strictly prohibited: {resolved}")
         if path_splits.setdefault(resolved, sp) != sp:
             raise ValueError(f"Split leakage for {resolved}")
         if not resolved.is_file():
@@ -135,16 +152,7 @@ def load_manifest(
                     f"({resolved}). Remove official test benchmarks from training/dev manifests."
                 )
 
-        items.append(
-            SceneItem(
-                id=item_id,
-                scene_id=scene_id,
-                task=task,
-                split=sp,
-                input_path=resolved,
-                prompt_key=prompt_key,
-            )
-        )
+        items.append(SceneItem(item_id, scene_id, task, sp, resolved, prompt_key))
 
     if split is not None:
         if split not in VALID_SPLITS:
@@ -215,7 +223,6 @@ def prepare_manifest_from_dir(
     """
     if not 0 <= confirm_ratio < 1 or per_task < 1:
         raise ValueError("Expected 0 <= confirm_ratio < 1 and per_task >= 1")
-    targets = {"gt", "target", "high", "clean", "sharp", "ground_truth"}
     root_dir = Path(root_dir).resolve()
     dest_csv = Path(dest_csv).resolve()
     rows: List[Dict[str, str]] = []
@@ -229,20 +236,14 @@ def prepare_manifest_from_dir(
         for p in sorted(task_dir.rglob("*")):
             if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
                 continue
-            if any(part.lower() in targets for part in p.relative_to(root_dir).parts[:-1]):
-                continue
-            if re.search(r"_(gt|target|high|clean|sharp|ground_truth)\.", p.name, re.I):
-                continue
-            p_resolved = p.resolve()
-            if any(part.lower() in targets for part in p_resolved.parent.parts[len(root_dir.parts):]):
+            if _is_gt_target_path(p, p.resolve(), root_dir):
                 continue
             rel_parts = p.relative_to(task_dir).parts
             if len(rel_parts) > 1 and rel_parts[0].lower() in INPUT_BUCKET_DIRS:
                 rel_parts = rel_parts[1:]
-            scene_key = f"{task}/{rel_parts[0]}" if len(rel_parts) > 1 else f"{task}/{p.stem}"
+            scene_key = f"{task}/{rel_parts[0] if len(rel_parts) > 1 else p.stem}"
             # Take strictly one representative frame per scene_id to prevent burst/video duplication
-            if scene_key not in scenes:
-                scenes[scene_key] = p
+            scenes.setdefault(scene_key, p)
 
         scene_items = list(scenes.items())[:per_task]
         n_confirm = max(1, int(round(len(scene_items) * confirm_ratio))) if confirm_ratio > 0 and len(scene_items) >= 4 else 0
@@ -256,16 +257,10 @@ def prepare_manifest_from_dir(
             path = img_path.resolve()
             if relative_paths and path.is_relative_to(dest_csv.parent):
                 path = path.relative_to(dest_csv.parent)
-            rows.append(
-                {
-                    "id": f"{task}_{idx:04d}",
-                    "scene_id": scene_id,
-                    "task": task,
-                    "split": split,
-                    "input_path": path.as_posix(),
-                    "prompt_key": prompt_key,
-                }
-            )
+            rows.append(dict(
+                id=f"{task}_{idx:04d}", scene_id=scene_id, task=task, split=split,
+                input_path=path.as_posix(), prompt_key=prompt_key,
+            ))
         counts[task] = len(scene_items)
 
     if not rows:
@@ -303,9 +298,7 @@ def stratified_select(items: Sequence[SceneItem], limit: int, seed: int) -> Tupl
     return selected, counts
 
 
-TASK_DEFAULT_MAX_SIDE: Dict[str, int] = {
-    "backlit": 512, "dehazing": 512, "denoising": 0, "deraining": 0, "lol": 0,
-}
+TASK_DEFAULT_MAX_SIDE: Dict[str, int] = {"backlit": 512, "dehazing": 512, "denoising": 0, "deraining": 0, "lol": 0}
 
 
 def default_max_side_for_task(task: str) -> int:

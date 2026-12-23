@@ -16,7 +16,7 @@ from typing import Dict, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from .pixels import _gaussian_blur, rgb_to_ycbcr
+from .pixels import _gaussian_blur, _hh1_mad, rgb_to_luma
 
 AXIS_NAMES: Tuple[str, str, str] = ("clean", "exp", "atm")
 DEFAULT_SCALES: Dict[str, float] = {
@@ -84,8 +84,8 @@ def ssim_structure_ms(
 
     Mathematically equal to 1.0 under exact positive-affine local luminance shifts Y' = aY + b.
     """
-    l1, _, _ = rgb_to_ycbcr(y.float().clamp(0.0, 1.0))
-    l2, _, _ = rgb_to_ycbcr(y0.float().clamp(0.0, 1.0))
+    l1 = rgb_to_luma(y.float().clamp(0.0, 1.0))
+    l2 = rgb_to_luma(y0.float().clamp(0.0, 1.0))
 
     scores = []
     cur1, cur2 = l1, l2
@@ -95,11 +95,9 @@ def ssim_structure_ms(
                 break
             cur1 = F.avg_pool2d(cur1, kernel_size=2, stride=2)
             cur2 = F.avg_pool2d(cur2, kernel_size=2, stride=2)
-        mu1 = _gaussian_blur(cur1, sigma=1.5, radius=5)
-        mu2 = _gaussian_blur(cur2, sigma=1.5, radius=5)
-        var1 = (_gaussian_blur(cur1 * cur1, sigma=1.5, radius=5) - mu1 * mu1).clamp_min(0.0)
-        var2 = (_gaussian_blur(cur2 * cur2, sigma=1.5, radius=5) - mu2 * mu2).clamp_min(0.0)
-        cov12 = _gaussian_blur(cur1 * cur2, sigma=1.5, radius=5) - mu1 * mu2
+        mu1, var1 = _moments_v2(cur1)
+        mu2, var2 = _moments_v2(cur2)
+        cov12 = _gaussian_blur(cur1 * cur2, 1.5, 5) - mu1 * mu2
         prod = var1 * var2
         zero_p = prod <= 1e-16
         std_prod = torch.where(zero_p, torch.zeros_like(prod),
@@ -145,18 +143,11 @@ def directional_stats(y: torch.Tensor, x: torch.Tensor) -> Dict[str, torch.Tenso
     yc = y.float().clamp(0.0, 1.0)
     xc = x.float().clamp(0.0, 1.0)
 
-    Y_y, _, _ = rgb_to_ycbcr(yc)
-    Y_x, _, _ = rgb_to_ycbcr(xc)
+    Y_y = rgb_to_luma(yc)
+    Y_x = rgb_to_luma(xc)
 
     # 1. Haar diagonal subband HH_1 MAD noise-floor proxy
-    H_even = (Y_y.shape[-2] // 2) * 2
-    W_even = (Y_y.shape[-1] // 2) * 2
-    Y_e = Y_y[:, 0, :H_even, :W_even]
-    hh1 = 0.5 * (Y_e[:, 0::2, 0::2] - Y_e[:, 0::2, 1::2] - Y_e[:, 1::2, 0::2] + Y_e[:, 1::2, 1::2])
-    if not H_even or not W_even:
-        sigma_hf = torch.zeros(y.shape[0], device=y.device, dtype=torch.float32)
-    else:
-        sigma_hf = hh1.abs().flatten(1).median(dim=1).values / 0.6745
+    sigma_hf = _hh1_mad(Y_y[:, 0])
     phi_clean = -torch.log(sigma_hf + 1e-3)
 
     # 2. Global luminance + input-fixed bottom-25% dark-zone luminance diagnostic
@@ -274,10 +265,8 @@ def ssim_batch(y: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     y1 = y.float().clamp(0.0, 1.0)
     y2 = ref.float().clamp(0.0, 1.0)
     c1, c2 = 0.01**2, 0.03**2
-    mu1 = _gaussian_blur(y1, sigma=1.5, radius=5)
-    mu2 = _gaussian_blur(y2, sigma=1.5, radius=5)
-    v1 = (_gaussian_blur(y1 * y1, sigma=1.5, radius=5) - mu1 * mu1).clamp_min(0.0)
-    v2 = (_gaussian_blur(y2 * y2, sigma=1.5, radius=5) - mu2 * mu2).clamp_min(0.0)
+    mu1, v1 = _moments_v2(y1)
+    mu2, v2 = _moments_v2(y2)
     cov = _gaussian_blur(y1 * y2, sigma=1.5, radius=5) - mu1 * mu2
     num = (2.0 * mu1 * mu2 + c1) * (2.0 * cov + c2)
     den = (mu1 * mu1 + mu2 * mu2 + c1) * (v1 + v2 + c2)
@@ -338,9 +327,7 @@ def kendall_tau_b(x_vals: Sequence[float], y_vals: Sequence[float], tie_eps: flo
     }
 
 
-def added_clipping_penalty_v2(
-    y, y0, hi_thresh=0.985, lo_thresh=0.015, margin=0.02, y_raw=None
-):
+def added_clipping_penalty_v2(y, y0, hi_thresh=0.985, lo_thresh=0.015, margin=0.02, y_raw=None):
     a, b = [t.float().clamp(0, 1) for t in (y, y0)]
 
     def delta(x, z):
@@ -354,14 +341,11 @@ def added_clipping_penalty_v2(
     if y_raw is not None:
         raw = y_raw.float()
         oob = (F.relu(raw - 1) + F.relu(-raw)).mean((1, 2, 3))
-    return dict(
-        c_clip=clip, c_oob=oob, delta_hi=h, delta_lo=low, delta_hi_ch=hi, delta_lo_ch=lo
-    )
+    return dict(c_clip=clip, c_oob=oob, delta_hi=h, delta_lo=low, delta_hi_ch=hi, delta_lo_ch=lo)
 
 
 def _luma_v2(y):
-    r, g, b = y.float().clamp(0, 1).split(1, 1)
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return rgb_to_luma(y.float().clamp(0, 1))
 
 
 def _moments_v2(x):
@@ -369,11 +353,11 @@ def _moments_v2(x):
     return mu, (_gaussian_blur(x.square(), 1.5, 5) - mu.square()).clamp_min(0)
 
 
-def _structure_maps(a, b, c3):
+def _structure_variances(a, b, c3):
     ma, va = _moments_v2(a)
     mb, vb = _moments_v2(b)
     cov = _gaussian_blur(a * b, 1.5, 5) - ma * mb
-    return (cov + c3) / torch.sqrt((va + c3) * (vb + c3)), va + vb
+    return (cov + c3) / torch.sqrt((va + c3) * (vb + c3)), va, vb
 
 
 def _local_softmin_from_maps(s, w, window=32, stride=16, tau_softmin=0.03, eps=1e-6):
@@ -385,15 +369,7 @@ def _local_softmin_from_maps(s, w, window=32, stride=16, tau_softmin=0.03, eps=1
     def pool(t):
         out = F.avg_pool2d(t, (wh, ww), (sh, sw), divisor_override=1)
         if (b - ww) % sw:
-            out = torch.cat(
-                [
-                    out,
-                    F.avg_pool2d(
-                        t[:, :, :, -ww:], (wh, ww), (sh, sw), divisor_override=1
-                    ),
-                ],
-                3,
-            )
+            out = torch.cat([out, F.avg_pool2d(t[:, :, :, -ww:], (wh, ww), (sh, sw), divisor_override=1)], 3)
         return out
 
     stacked = torch.cat([s * w, w], 1)
@@ -413,8 +389,12 @@ def _local_softmin_from_maps(s, w, window=32, stride=16, tau_softmin=0.03, eps=1
 def _halo_from_luma(a, b, ratio_thresh=1.75, margin=0.03, eps_std=0.02):
     if min(a.shape[-2:]) >= 16:
         a, b = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)
-    std_y = (_moments_v2(a)[1] + 1e-12).sqrt()
-    ref = (_moments_v2(b)[1] + 1e-12).sqrt().detach()
+    return _halo_from_variances(_moments_v2(a)[1], _moments_v2(b)[1], ratio_thresh, margin, eps_std)
+
+
+def _halo_from_variances(va, vb, ratio_thresh=1.75, margin=0.03, eps_std=0.02):
+    std_y = (va + 1e-12).sqrt()
+    ref = (vb + 1e-12).sqrt().detach()
     ex = F.relu((std_y + eps_std) / (ref + eps_std) - ratio_thresh)
     w = 0.2 + 0.8 * (ref / (ref.mean((2, 3), keepdim=True) + 1e-6)).clamp(0, 2)
     excess = (w * ex).sum((1, 2, 3)) / w.sum((1, 2, 3)).clamp_min(1e-6)
@@ -422,59 +402,22 @@ def _halo_from_luma(a, b, ratio_thresh=1.75, margin=0.03, eps_std=0.02):
 
 
 def ssim_structure_ms_v2(y, y0, weights=(0.5, 0.3, 0.2), c3=1e-4, eps=1e-6):
-    if not weights or any(w < 0 for w in weights):
-        raise ValueError("weights must be non-empty and non-negative")
-    a, b = map(_luma_v2, (y, y0))
-    total = 0.0
-    w_sum = 0.0
-    for i, weight in enumerate(weights):
-        if i:
-            if min(a.shape[-2:]) < 16:
-                break
-            a, b = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)
-        s, w = _structure_maps(a, b, c3)
-        total = total + weight * ((s * w).sum((1, 2, 3)) + eps) / (w.sum((1, 2, 3)) + eps)
-        w_sum += weight
-    if w_sum <= 0.0:
-        raise ValueError("Active multi-scale weight sum must be positive")
-    return total / w_sum
+    return _multiscale(y, y0, weights, c3, eps, safety=False)[0]
 
 
-def local_structure_softmin_v2(
-    y, y0, window=32, stride=16, tau_softmin=0.03, c3=1e-4, eps=1e-6
-):
-    s, w = _structure_maps(_luma_v2(y), _luma_v2(y0), c3)
-    return _local_softmin_from_maps(
-        s, w, window=window, stride=stride, tau_softmin=tau_softmin, eps=eps
-    )
+def local_structure_softmin_v2(y, y0, window=32, stride=16, tau_softmin=0.03, c3=1e-4, eps=1e-6):
+    s, va, vb = _structure_variances(_luma_v2(y), _luma_v2(y0), c3)
+    return _local_softmin_from_maps(s, va + vb, window=window, stride=stride, tau_softmin=tau_softmin, eps=eps)
 
 
 def halo_overshoot_penalty_v2(y, y0, ratio_thresh=1.75, margin=0.03, eps_std=0.02):
     a, b = map(_luma_v2, (y, y0))
-    return _halo_from_luma(
-        a, b, ratio_thresh=ratio_thresh, margin=margin, eps_std=eps_std
-    )
+    return _halo_from_luma(a, b, ratio_thresh=ratio_thresh, margin=margin, eps_std=eps_std)
 
 
-def safety_penalty_v2(
-    y,
-    y0,
-    *,
-    y_raw=None,
-    tau_clip=0.02,
-    tau_struct=0.90,
-    tau_loc=0.78,
-    tau_halo=0.02,
-    struct_weight=5.0,
-    loc_weight=3.0,
-    halo_weight=2.0,
-    weights=(0.5, 0.3, 0.2),
-    c3=1e-4,
-    eps=1e-6,
-):
+def _multiscale(y, y0, weights, c3, eps, *, safety):
     if not weights or any(w < 0 for w in weights):
         raise ValueError("weights must be non-empty and non-negative")
-    d = added_clipping_penalty_v2(y, y0, y_raw=y_raw)
     l1, l2 = _luma_v2(y), _luma_v2(y0)
     # Single pass across scales: reuse scale-0 maps for local softmin and scale-1 luma for halo.
     a, b = l1, l2
@@ -487,35 +430,27 @@ def safety_penalty_v2(
             if min(a.shape[-2:]) < 16:
                 break
             a, b = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)
-        ma, va = _moments_v2(a)
-        mb, vb = _moments_v2(b)
-        cov = _gaussian_blur(a * b, 1.5, 5) - ma * mb
-        s = (cov + c3) / torch.sqrt((va + c3) * (vb + c3))
+        s, va, vb = _structure_variances(a, b, c3)
         w = va + vb
         total = total + weight * ((s * w).sum((1, 2, 3)) + eps) / (w.sum((1, 2, 3)) + eps)
         w_sum += weight
-        if i == 0:
+        if safety and i == 0:
             loc = _local_softmin_from_maps(s, w, eps=eps)
-            if min(a.shape[-2:]) < 16:
-                std_y = (va + 1e-12).sqrt()
-                ref = (vb + 1e-12).sqrt().detach()
-                ex = F.relu((std_y + 0.02) / (ref + 0.02) - 1.75)
-                hw = 0.2 + 0.8 * (ref / (ref.mean((2, 3), keepdim=True) + 1e-6)).clamp(0, 2)
-                excess = (hw * ex).sum((1, 2, 3)) / hw.sum((1, 2, 3)).clamp_min(1e-6)
-                halo = dict(c_halo=F.relu(excess - 0.03), halo_excess=excess)
-        elif i == 1:
-            std_y = (va + 1e-12).sqrt()
-            ref = (vb + 1e-12).sqrt().detach()
-            ex = F.relu((std_y + 0.02) / (ref + 0.02) - 1.75)
-            hw = 0.2 + 0.8 * (ref / (ref.mean((2, 3), keepdim=True) + 1e-6)).clamp(0, 2)
-            excess = (hw * ex).sum((1, 2, 3)) / hw.sum((1, 2, 3)).clamp_min(1e-6)
-            halo = dict(c_halo=F.relu(excess - 0.03), halo_excess=excess)
+        if safety and (i == 1 or (i == 0 and min(a.shape[-2:]) < 16)):
+            halo = _halo_from_variances(va, vb)
     if w_sum <= 0.0:
         raise ValueError("Active multi-scale weight sum must be positive")
-    if halo is None:
+    if safety and halo is None:
         halo = _halo_from_luma(l1, l2)
-    assert loc is not None
-    ms = total / w_sum
+    return total / w_sum, loc, halo
+
+
+def safety_penalty_v2(
+    y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
+    struct_weight=5.0, loc_weight=3.0, halo_weight=2.0, weights=(0.5, 0.3, 0.2), c3=1e-4, eps=1e-6,
+):
+    ms, loc, halo = _multiscale(y, y0, weights, c3, eps, safety=True)
+    d = added_clipping_penalty_v2(y, y0, y_raw=y_raw)
     ls = loc["s_loc_act"]
     d.update(halo)
     d.update(
@@ -542,9 +477,7 @@ def safety_penalty_v2(
     )
     return d
 
-def checkerboard_penalty_v21(
-    y, y0, window=32, stride=16, tau_p2=0.003, tau_p4=0.0045, top_frac=0.05, eps=1e-6
-):
+def checkerboard_penalty_v21(y, y0, window=32, stride=16, tau_p2=0.003, tau_p4=0.0045, top_frac=0.05, eps=1e-6):
     r = y.float().clamp(0, 1) - y0.float().clamp(0, 1)
     n, c, h, w = r.shape
     result = {}
@@ -560,23 +493,15 @@ def checkerboard_penalty_v21(
                 step = max(1, min(stride // p, width))
                 pooled = phases.unfold(axis, width, step).mean(-1)
                 if (size - width) % step:
-                    edge = phases.narrow(axis, size - width, width).mean(
-                        axis, keepdim=True
-                    )
+                    edge = phases.narrow(axis, size - width, width).mean(axis, keepdim=True)
                     pooled = torch.cat((pooled, edge), axis)
                 phases = pooled
             m = phases.reshape(n, c, p, p, -1)
             d = torch.arange(p, device=r.device, dtype=r.dtype) - (p - 1) / 2
             residual = m - m.mean((2, 3), keepdim=True)
             for coord in (d[:, None, None], d[None, :, None]):
-                residual = residual - coord * (m * coord).sum((2, 3), keepdim=True) / (
-                    p * d.square().sum()
-                )
-            energy = (
-                ((residual.square().mean((2, 3)) + eps * eps).sqrt() - eps)
-                .max(1)
-                .values
-            )
+                residual = residual - coord * (m * coord).sum((2, 3), keepdim=True) / (p * d.square().sum())
+            energy = ((residual.square().mean((2, 3)) + eps * eps).sqrt() - eps).max(1).values
         k = max(1, math.ceil(top_frac * energy.size(1)))
         top = energy.topk(k, dim=1).values
         result[f"e_p{p}"] = top.mean(1)
@@ -587,27 +512,12 @@ def checkerboard_penalty_v21(
 
 
 def safety_penalty_v21(
-    y,
-    y0,
-    *,
-    y_raw=None,
-    tau_clip=0.02,
-    tau_struct=0.90,
-    tau_loc=0.78,
-    tau_halo=0.02,
-    tau_checker=0.003,
-    checker_weight=20.0,
-    **v2_kwargs,
+    y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
+    tau_checker=0.003, checker_weight=20.0, **v2_kwargs,
 ):
     result = safety_penalty_v2(
-        y,
-        y0,
-        y_raw=y_raw,
-        tau_clip=tau_clip,
-        tau_struct=tau_struct,
-        tau_loc=tau_loc,
-        tau_halo=tau_halo,
-        **v2_kwargs,
+        y, y0, y_raw=y_raw, tau_clip=tau_clip, tau_struct=tau_struct,
+        tau_loc=tau_loc, tau_halo=tau_halo, **v2_kwargs,
     )
     result.update(checkerboard_penalty_v21(y, y0))
     result["fail_checker"] = result["c_checker"] > tau_checker

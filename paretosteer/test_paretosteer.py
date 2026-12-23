@@ -374,6 +374,8 @@ class ParetoSteerAcceptanceTests(unittest.TestCase):
                 with self.assertRaises(InterruptedError):
                     run_gate_b(manifest, cache_path, resume, **opts)
             self.assertEqual(len((resume / "gate_b_progress.jsonl").read_text().splitlines()), 1)
+            progress = resume / "gate_b_progress.jsonl"
+            progress.write_text("\n  \n" + progress.read_text().rstrip())
             resumed = run_gate_b(manifest, cache_path, resume, **opts)
             self.assertEqual(resumed, rep_b)
             with patch.object(gates, "load_image_tensor", side_effect=AssertionError):
@@ -470,6 +472,37 @@ class ParetoSteerAcceptanceTests(unittest.TestCase):
                 ["lol/0", "lol/1", "lol/2", "deraining/scene01"],
             )
 
+    def test_manifest_bom_and_external_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "high" / "inputs"
+            task = root / "lol"
+            task.mkdir(parents=True)
+            image = task / "sample.png"
+            Image.new("RGB", (8, 8)).save(image)
+            csv_path, _ = data.prepare_manifest_from_dir(root, root / "data.csv")
+            csv_path.write_bytes(b"\xef\xbb\xbf" + csv_path.read_bytes())
+            self.assertEqual(load_manifest(csv_path)[0].id, "lol_0000")
+            resolve = Path.resolve
+            target = Path(tmp) / "gt" / image.name
+            with patch.object(Path, "resolve", lambda p: target if p == image else resolve(p)):
+                with self.assertRaisesRegex(ValueError, "No input images"):
+                    data.prepare_manifest_from_dir(root, csv_path)
+
+    def test_manifest_gt_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lol/GT").mkdir(parents=True)
+            manifest = root / "data.csv"
+            header = "id,scene_id,task,split,input_path,prompt_key\n"
+            for name in ("GT/x.png", "x_clean.png", "ground_truth.png"):
+                (root / "lol" / name).touch()
+                manifest.write_text(header + f"one,lol/one,lol,dev,lol/{name},lol\n", encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "GT target path"):
+                    load_manifest(manifest)
+            (root / "lol/highlight.png").touch()
+            data.prepare_manifest_from_dir(root, manifest)
+            self.assertEqual([s.input_path.name for s in load_manifest(manifest)], ["highlight.png"])
+
     def test_manifest_guards_and_sampling(self):
         for name in ("sublime", "timeframe"):
             self.assertIsNone(data._check_forbidden_provenance(name))
@@ -525,6 +558,11 @@ class ParetoSteerAcceptanceTests(unittest.TestCase):
         module.Qwen2_5_VLForConditionalGeneration.from_pretrained.return_value = model
         with patch.dict("sys.modules", transformers=module):
             vlm = judge.QwenVLMJudge(device="cpu", mode="multi")
+            load = module.Qwen2_5_VLForConditionalGeneration.from_pretrained
+            self.assertEqual(load.call_args.kwargs, {"dtype": torch.bfloat16})
+            load.side_effect = [TypeError("legacy dtype"), model]
+            judge.QwenVLMJudge(device="cpu")
+            self.assertEqual(load.call_args.kwargs, {"torch_dtype": torch.bfloat16})
             self.assertEqual(processor.tokenizer.padding_side, "left")
             self.assertEqual(vlm.token_audit["boundary_token_ids"]["A"], ord("A"))
             logits, _ = vlm._score_batch_directions([[], []], "test")
@@ -548,6 +586,13 @@ class ParetoSteerAcceptanceTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as error:
                     main()
                 self.assertEqual(error.exception.code, 2)
+        for cmd in ("gate-a", "gate-b", "text", "diagnostic-v21-b0"):
+            paths = [] if cmd == "text" else ["--manifest", "m", "--cache", "c"]
+            with self.subTest(cmd=cmd), patch("sys.argv", ["prog", cmd, *paths, "--seed", "-1"]):
+                with patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--seed must be nonnegative", str(stderr.write.call_args))
         x = torch.zeros(1, 3, 16, 16, device=self.dev)
         empty = gates._reachability_summary([x], x, x, safe_thresh=-1)
         self.assertIsNone(empty["response_singular_values"])
@@ -893,6 +938,8 @@ class PostTrainMilestone1Tests(unittest.TestCase):
             replay.load_adapter(path)
             actual = model(x, text)
             self.assertTrue(torch.equal(actual, replay(x, text)))
+            with self.assertRaisesRegex(ValueError, "pref_u_fixed requires a preference-gated adapter"):
+                replay.export_merged_backbone(torch.zeros(3))
             merged = replay.export_merged_backbone()
             self.assertFalse(any(isinstance(m, LoRAConv1x1) for m in merged.modules()))
             torch.testing.assert_close(actual, merged(x, text), atol=1e-5, rtol=0)
@@ -1066,6 +1113,14 @@ class PostTrainMilestone1Tests(unittest.TestCase):
                 for row in rows:
                     self.assertTrue(all(math.isfinite(v) for v in row.values()))
                     self.assertGreater(row["grad_norm"], 0)
+            positive = json.loads(pair.read_text())
+            unsafe = dict(positive, id="unsafe", pair_type="safe_vs_unsafe", win_path=str(img))
+            pair.write_text(json.dumps(positive) + "\n" + json.dumps(unsafe))
+            mixed = train_lora_pref(pair, cache, root / "mixed", **opts)
+            self.assertEqual(mixed["task_betas"], json.loads((out / "train_report.json").read_text())["task_betas"])
+            pair.write_text(json.dumps(unsafe))
+            fallback = train_lora_pref(pair, cache, root / "fallback", **opts)
+            self.assertEqual(fallback["task_betas"], {"denoising": 200.0})
             for mode, arg in (
                 ("light", ["--rank", "0"]),
                 ("light", ["--lr", "inf"]),
@@ -1108,49 +1163,204 @@ class PostTrainMilestone2Tests(unittest.TestCase):
                         vectors={"denoising": torch.eye(256)[:3]}, V_svd=torch.eye(256)[:, :3]), cache)
         return manifest, cache
 
-    def test_judge_7b_parsers_and_swap_consistency(self):
-        from .judge_7b import Base7BJudge, parse_quality_score, parse_pair_choice
+    def test_judge_protocol(self):
+        from .judge_7b import build_7b_judge
 
-        for raw in (
-            "",
-            "nan",
-            "Inf",
-            "101",
-            "-1",
-            "unknown",
-            "<answer>NaN</answer> 3",
-            "<answer>3.5 4.2</answer>",
-            "3.5 4.2",
-            "6 / 5",
-            "<answer>9/5</answer>",
+        loader = Mock()
+        loader.from_pretrained.side_effect = [TypeError("dtype"), Mock()]
+        module = SimpleNamespace(AutoProcessor=Mock(), Qwen2_5_VLForConditionalGeneration=loader)
+        with patch.dict("sys.modules", transformers=module):
+            judge7 = build_7b_judge("q_insight_cmp", device="cpu")
+        first, retry = loader.from_pretrained.call_args_list
+        self.assertEqual(first.kwargs["dtype"], torch.bfloat16)
+        self.assertEqual(retry.kwargs["torch_dtype"], torch.bfloat16)
+        self.assertEqual(judge7.tokens, 1024)
+        x = torch.zeros(1, 3, 16, 16)
+        a, b = x + .2, x + .8
+        judge7._generate = Mock(side_effect=[("Image A", True), ("Image B", False), ("4/5", True)])
+        verdict = judge7.compare_pair(a, b, x, "lol")
+        self.assertTrue(verdict.truncated_fwd and not verdict.truncated_rev)
+        call = judge7._generate.call_args_list[0]
+        content, images = call.args
+        self.assertEqual(images, [x, a, b])
+        self.assertEqual([c["text"] for c in content[:-1:2]], ["Reference low-quality image:", "Image A:", "Image B:"])
+        self.assertIn("low-light", content[-1]["text"])
+        self.assertNotIn("lol", content[-1]["text"])
+        self.assertIn("<think>", call.kwargs["system"])
+        self.assertEqual(judge7.score_single(x)[:2], (4, True))
+        prompt = judge7._generate.call_args.args[0][-1]["text"]
+        for token in ("<think>", "<answer>", "1 and 5"):
+            self.assertIn(token, prompt)
+
+    def test_cuda_init_before_reset(self):
+        events = []
+        dev = torch.device("cuda:1")
+        with patch.object(torch.cuda, "init", side_effect=lambda: events.append("init")), \
+             patch.object(torch.cuda, "reset_peak_memory_stats", side_effect=events.append):
+            gates._init_cuda_peak(torch.device("cpu"), dev, dev)
+        self.assertEqual(events, ["init", dev])
+
+    def test_diversity_and_caps(self):
+        from .mine_pairs import _select_diverse
+
+        pool = [(k, torch.tensor([v]), {}) for k, v in (("b", .75), ("a", .25), ("c", .24))]
+        def select(rows, threshold=.05, cap=3):
+            kept, dropped, skipped = _select_diverse(rows, [torch.tensor([.5])], threshold, cap)
+            return [r[0] for r in kept], dropped, skipped
+        self.assertEqual(select(pool), select(pool[::-1]))
+        self.assertEqual(select(pool), (["c", "b"], 1, 0))
+        self.assertEqual(select(pool[:2]), select(pool[:2][::-1]))
+        self.assertEqual(select(pool, 0), (["b", "a", "c"], 0, 0))
+        self.assertEqual(select(pool, 0, 1), (["b"], 0, 2))
+
+    def test_reference_gradient_and_relative_margin(self):
+        from .losses import charbonnier_distance, margin_ranking_loss, sc_dpo_loss
+
+        ref = torch.full((1, 3, 32, 32), .4)
+        lose = ref + .002
+        y = ref.clone().requires_grad_()
+        out = sc_dpo_loss(y, ref, ref, lose)
+        out["loss"].backward()
+        self.assertEqual(y.grad.abs().max().item(), 0)
+        self.assertEqual(sc_dpo_loss(ref, ref, ref + 3e-5, lose)["l_pref"], 0)
+        self.assertGreater(sc_dpo_loss(lose, ref, ref, lose)["l_pref"], 0)
+        self.assertEqual(sc_dpo_loss(ref - .1, ref, ref, lose)["l_pref"], 0)
+        self.assertAlmostEqual(sc_dpo_loss(ref, ref, lose, ref)["l_pref"].item(), math.log(2))
+        sep = charbonnier_distance(ref, lose).item()
+        self.assertAlmostEqual(margin_ranking_loss(lose, ref, ref, lose)["l_pref"].item(), 1.5 * sep)
+        for size in (12, 16, 35):
+            img = torch.rand(2, 3, size, size)
+            base = img * .1
+            halo = metrics.halo_overshoot_penalty_v2(img, base)
+            for weights in ((1.,), (.5, .3, .2)):
+                combined = metrics.safety_penalty_v2(img, base, weights=weights)
+                for key in halo:
+                    torch.testing.assert_close(combined[key], halo[key], atol=1e-7, rtol=0)
+
+    def test_generate_eos_and_system(self):
+        from .judge_7b import _QwenJudge
+
+        judge = object.__new__(_QwenJudge)
+        judge.device, judge.tokens = torch.device("cpu"), 2
+        batch = {"input_ids": torch.tensor([[1]]), "metadata": "plain"}
+        judge.processor = Mock()
+        judge.processor.return_value = batch
+        judge.processor.batch_decode.return_value = ["ok"]
+        judge.processor.tokenizer.eos_token_id = 151645
+        judge.model = Mock()
+        for eos, output, truncated in (
+            (None, [7, 151645], False), (42, [7, 42], False),
+            ([151645, 151643], [7, 151643], False), ((42,), [7, 151645], False),
+            ({42}, [7, 8], True), (None, [], False),
         ):
-            self.assertEqual(parse_quality_score(raw), (None, False))
-        self.assertEqual(parse_quality_score("99", min_val=1.0, max_val=5.0), (None, False))
-        self.assertEqual(parse_quality_score("3.5 / 10", min_val=1.0, max_val=5.0), (None, False))
-        self.assertEqual(parse_quality_score("<answer>3.85 / 5.0</answer>", min_val=1.0, max_val=5.0), (3.85, True))
-        for raw in (
-            "score: 3.5",
-            "1 <answer>3.5</answer> 7",
-            "quality 3.5",
-            "<answer>3.5 / 5.0</answer>",
-            "<think>Clean edges.</think>\n<answer>3.5 out of 5</answer>",
-        ):
-            self.assertEqual(parse_quality_score(raw), (3.5, True))
+            judge.model.generation_config.eos_token_id = eos
+            judge.model.generate.return_value = torch.tensor([[1, *output]])
+            self.assertEqual(judge._generate([], [], "system"), ("ok", truncated))
+            self.assertEqual(judge.model.generate.call_args.kwargs["metadata"], "plain")
+            messages = judge.processor.apply_chat_template.call_args.args[0]
+            self.assertEqual(messages[0], {"role": "system", "content": "system"})
+
+    def test_unsafe_tie_break(self):
+        from . import mine_pairs as mining
+
+        item = SimpleNamespace(id="s", scene_id="s", task="lol", prompt_key="lol")
+        x = torch.zeros(1, 3, 16, 16)
+        inputs = [(item, x, x, (), None, None, None, None)]
+        stats = dict(is_safe_v21=torch.tensor(False), c_total_v21=torch.tensor(1.))
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(mining, "dev_inputs", return_value=inputs), \
+             patch.object(mining, "_predictions", return_value=[("z", x + .2), ("a", x + .3)]), \
+             patch.object(mining, "safety_penalty_v21", return_value=stats):
+            mining.mine_candidates(None, None, tmp)
+            scene = json.loads((Path(tmp) / "candidate_queue.jsonl").read_text())
+            self.assertEqual([c["source"] for c in scene["candidates"]], ["a"])
+
+    def test_gate_accepts_benign_ties(self):
+        from . import judge_7b as j
+
+        x = torch.rand(1, 3, 32, 32)
+        item = SimpleNamespace(scene_id="s", task="lol", prompt_key="lol")
+        expert = j.Base7BJudge()
+        expert._compare_once = Mock(side_effect=["A", "B"] * 9 + ["Similar"] * 10)
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(j, "build_7b_judge", return_value=expert), \
+             patch.object(j, "dev_inputs", return_value=[(item, x, x, (0, 0, 16, 16))]):
+            report = j.run_gate_a_7b(None, None, tmp, device="cpu")
+            self.assertEqual(report["trap_decisive_coverage"], 1)
+            self.assertEqual(report["decisive_coverage"], 9 / 14)
+            self.assertEqual(report["automated_verdict"], "GATE_A_7B_PASS")
+
+    def test_abstention_gate_and_cached_duels(self):
+        from . import judge_7b as j
+
+        x = torch.zeros(1, 3, 32, 32)
+        item = SimpleNamespace(scene_id="s", task="lol", prompt_key="lol")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expert = j.Base7BJudge()
+            expert._compare_once = Mock(return_value="Similar")
+            with patch.object(j, "build_7b_judge", return_value=expert), \
+                 patch.object(j, "dev_inputs", return_value=[(item, x, x + .4, (0, 0, 16, 16))]):
+                report = j.run_gate_a_7b(None, None, root, device="cpu")
+            self.assertEqual(report["automated_verdict"], "GATE_A_7B_FAIL")
+            self.assertEqual(report["decisive_swap_consistency"], 0)
+            self.assertEqual(report["decisive_coverage"], 0)
+            first = json.loads((root / "gate_a_7b_duels.jsonl").read_text().splitlines()[0])
+            self.assertTrue({"ok_fwd", "ok_rev", "truncated_fwd", "truncated_rev", "latency_ms",
+                             "raw_fwd", "raw_rev"} <= first.keys())
+            rows = []
+            for i in range(3):
+                path = f"{i}.pt"
+                torch.save(x + i / 4, root / path)
+                rows.append(dict(pt_path=path, cand_id=str(i), source=str(i), is_safe_v21=True))
+            for name in ("z", "a"):
+                torch.save(x, root / f"{name}.pt")
+                rows.append(dict(pt_path=f"{name}.pt", cand_id=name, source=name, is_safe_v21=False, c_total_v21=1.0))
+            queue = root / "queue.jsonl"
+            queue.write_text(json.dumps(dict(**vars(item), id="s", split="dev", input_path="0.pt",
+                                             y0=rows[0], candidates=rows[1:])))
+            expert._compare_once = Mock(side_effect=["A", "B", "A", "B", "Similar", "Similar"])
+            with patch.object(j, "build_7b_judge", return_value=expert):
+                report = j.score_candidate_queue_7b(queue, root, judge_device="cpu", stage1_backend="none")
+            pairs = [json.loads(line) for line in (root / "pairs.jsonl").read_text().splitlines()]
+            self.assertEqual([p["lose_cand_id"] for p in pairs if p["pair_type"] == "safe_vs_unsafe"], ["a"])
+            self.assertEqual(expert._compare_once.call_count, 6)
+            self.assertEqual(len((root / "stage2_duels.jsonl").read_text().splitlines()), 3)
+            self.assertEqual(report["stage2_decisive_swap_consistency"], 1)
+            self.assertEqual(report["stage2_decisive_coverage"], 2/3)
+            self.assertEqual(report["stage2_double_tie_rate"], 1/3)
+            self.assertEqual(report["stage2_truncation_rate"], 0)
+
+    def test_quality_score(self):
+        from .judge_7b import parse_quality_score
+
+        for raw, value in (("1", 1), ("5", 5), ("Score: **3.5**", 3.5), ("4/5", 4),
+                           ("<think>2 or 3</think><answer>3 out of 5</answer>", 3)):
+            self.assertEqual(parse_quality_score(raw, min_val=1, max_val=5), (value, True), raw)
+        for raw in ("", "nan", "inf", "3%", "0", "6", "3 4", "3/10", "<answer>4",
+                    "<think>3", "<answer>3</answer><answer>4</answer>"):
+            self.assertEqual(parse_quality_score(raw, min_val=1, max_val=5), (None, False), raw)
+        self.assertEqual(parse_quality_score("3.5 / 5.0"), (3.5, True))
+        self.assertEqual(parse_quality_score("6/5"), (None, False))
+        self.assertEqual(parse_quality_score("3/5", max_val=4), (None, False))
+
+    def test_pair_choice(self):
+        from .judge_7b import parse_pair_choice
+
         for raw, choice in (
-            ("Image 1", 1),
-            ("First", 1),
-            ("Second", -1),
-            ("A\n<answer>B</answer>", -1),
-            ("Same", 0),
-            ("Equal", 0),
+            ("Image A", 1), ("Image B", -1), ("**Similar**", 0), ("T", 0), ("Tie", 0),
+            ("Same", 0), ("Equal", 0), ("First", 1), ("Second", -1), ("<answer>1</answer>", 1),
+            ("Answer: A", 1), ("Winner: B", -1), ("Better image: Image 2", -1),
             ("<think>Sharp.</think><answer>Image 1 is better than Image 2.</answer>", 1),
-            ("<answer>The second image has higher visual quality.</answer>", -1),
-            ("<answer>1</answer>", 1),
-            ("<answer>2</answer>", -1),
         ):
-            self.assertEqual(parse_pair_choice(raw), (choice, True))
-        for raw in ("A or B", "A\nB", "unknown", "", "1", "2"):
-            self.assertEqual(parse_pair_choice(raw), (0, False))
+            self.assertEqual(parse_pair_choice(raw), (choice, True), raw)
+        for raw in ("", "1", "unknown", "A or B", "Image A\nWinner: B", "<answer>A",
+                    "T is better", "A is better than A", "Image A is better than A"):
+            self.assertEqual(parse_pair_choice(raw), (0, False), raw)
+
+    def test_judge_7b_swap_consistency(self):
+        from .judge_7b import Base7BJudge
+
         a = torch.zeros(1, 3, 32, 32)
         j = Base7BJudge()
         for answers, expected in [(("A", "B"), (1, True, True)), (("A", "A"), (0, True, False)),
@@ -1201,6 +1411,8 @@ class PostTrainMilestone2Tests(unittest.TestCase):
                             device="cpu", crop_size=64, limit=1, dedup_l1=0, max_unsafe_losers=7)
             self.assertEqual(mined_rep["total_generated"], 7)
             self.assertEqual(mined_rep["dedup_dropped"], 0)
+            self.assertEqual(mined_rep["raw_unsafe_candidates"], mined_rep["unsafe_candidates"])
+            self.assertEqual(mined_rep["unsafe_cap_skipped"], 0)
             self.assertIn("denoising", mined_rep["per_task_unsafe"])
             queue = mined / "candidate_queue.jsonl"
             scene = json.loads(queue.read_text())
@@ -1219,6 +1431,8 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             out = root / "nested" / "score"
             report = score_candidate_queue_7b(queue, out, mock_7b=True, max_pairs_per_scene=3)
             self.assertEqual(report["pairs_by_type"]["safe_vs_unsafe"], 1)
+            score = json.loads((out / "stage1_scores.jsonl").read_text().splitlines()[0])
+            self.assertTrue({"raw", "parse_ok", "truncated", "latency_ms"} <= score.keys())
             report_no_s1 = score_candidate_queue_7b(
                 queue, root / "score_no_s1", stage1_backend="none", mock_7b=True, judge_device="cpu"
             )
@@ -1236,6 +1450,7 @@ class PostTrainMilestone2Tests(unittest.TestCase):
                 train_lora_pref(pairs, cache, root / loss, loss_type=loss, steps=2, **opts)
                 self.assertTrue((root / loss / "adapter_final.pt").is_file())
                 lines = (root / loss / "train.jsonl").read_text().splitlines()
+                self.assertIn("grad_clipped", json.loads(lines[0]))
                 self.assertEqual(len(lines), 2)
                 self.assertTrue(all(math.isfinite(v) for line in lines for v in json.loads(line).values()))
             scene["split"] = "confirm"
@@ -1250,15 +1465,24 @@ class PostTrainMilestone2Tests(unittest.TestCase):
                           ("score-queue-7b", "--top-k")):
             args = [cmd, "--out", "out"]
             args += ["--queue", "q"] if cmd.startswith("score") else ["--manifest", "m", "--cache", "c"]
-            self.assertEqual(build_parser().parse_args(args).cmd, cmd)
+            parsed = build_parser().parse_args(args)
+            self.assertEqual(parsed.cmd, cmd)
+            if cmd.endswith("7b"):
+                self.assertEqual(parsed.max_new_tokens, 1024)
             with patch("sys.argv", ["prog", *args, flag, "-1"]), patch("sys.stderr"), self.assertRaises(SystemExit):
                 main()
-        for name in ("requirements_vlm.txt", "scripts/run_gate_a_7b.sh", "scripts/run_posttrain_phase1.sh"):
+        for name in ("requirements_vlm.txt", "scripts/_common.sh", "scripts/run_gate_a_7b.sh", "scripts/run_posttrain_phase1.sh"):
             content = (Path(__file__).resolve().parents[1] / name).read_bytes()
             self.assertNotIn(b"\r", content)
             if name.endswith(".sh"):
                 self.assertTrue(content.startswith(b"#!/"))
                 self.assertIn(b"set -euo pipefail", content)
+                if "run_" in name:
+                    self.assertIn(b"MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-1024}", content)
+                    self.assertIn(b"source scripts/_common.sh", content)
+                if "run_gate" in name:
+                    self.assertIn(b"GATE_A_7B_PASS", content)
+                    self.assertIn(b'exit "$failed"', content)
 
 
 

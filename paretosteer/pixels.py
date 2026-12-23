@@ -21,9 +21,14 @@ _KG = 0.7152
 _KB = 0.0722
 
 
+def rgb_to_luma(rgb: torch.Tensor) -> torch.Tensor:
+    """Rec. 709 luma with the channel dimension retained."""
+    return _KR * rgb[:, 0:1] + _KG * rgb[:, 1:2] + _KB * rgb[:, 2:3]
+
+
 def rgb_to_ycbcr(rgb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    r, g, b = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
-    y = _KR * r + _KG * g + _KB * b
+    y = rgb_to_luma(rgb)
+    r, b = rgb[:, 0:1], rgb[:, 2:3]
     cb = (b - y) / (2.0 * (1.0 - _KB))
     cr = (r - y) / (2.0 * (1.0 - _KR))
     return y, cb, cr
@@ -34,6 +39,21 @@ def ycbcr_to_rgb(y: torch.Tensor, cb: torch.Tensor, cr: torch.Tensor) -> torch.T
     b = y + 2.0 * (1.0 - _KB) * cb
     g = (y - _KR * r - _KB * b) / _KG
     return torch.cat([r, g, b], dim=1)
+
+
+def _luma_grad(y):
+    gx = F.pad(y.diff(dim=-1), (0, 1, 0, 0), mode="replicate") if y.shape[-1] > 1 else torch.zeros_like(y)
+    gy = F.pad(y.diff(dim=-2), (0, 0, 0, 1), mode="replicate") if y.shape[-2] > 1 else torch.zeros_like(y)
+    return gx, gy
+
+
+def _hh1_mad(y):
+    h, w = y.shape[-2:]
+    if min(h, w) < 2:
+        return y.new_zeros(y.size(0))
+    y = y[:, :h // 2 * 2, :w // 2 * 2]
+    hh = 0.5 * (y[:, ::2, ::2] - y[:, ::2, 1::2] - y[:, 1::2, ::2] + y[:, 1::2, 1::2])
+    return hh.abs().flatten(1).median(dim=1).values / 0.6745
 
 
 def _box_mean(x: torch.Tensor, radius: int) -> torch.Tensor:
@@ -75,6 +95,17 @@ def _gamma(y: torch.Tensor, gamma: float | torch.Tensor) -> torch.Tensor:
     return torch.where(pos, safe.pow(gamma), torch.zeros_like(y))
 
 
+def _action_params(y0, action, dim):
+    B = y0.shape[0]
+    if action.ndim == 1:
+        action = action.unsqueeze(0).expand(B, -1)
+    if action.shape != (B, dim):
+        raise ValueError(f"Expected action shape ({B}, {dim}), got {tuple(action.shape)}")
+    if not action.requires_grad and bool((action == 0).all().item()):
+        return None
+    return action.float()[:, :, None, None, None].unbind(1)
+
+
 def apply_pixel_only_3(
     y0: torch.Tensor,
     action: torch.Tensor,
@@ -93,18 +124,10 @@ def apply_pixel_only_3(
       4. Chroma scale: (Cb, Cr) -> (1 + c_sat * a1) * (Cb, Cr)
       5. RGB recon & clamp [0, 1]
     """
-    B = y0.shape[0]
-    if action.ndim == 1:
-        action = action.unsqueeze(0).expand(B, -1)
-    if action.shape != (B, D_PIXEL_MIN):
-        raise ValueError(f"Expected action shape ({B}, {D_PIXEL_MIN}), got {tuple(action.shape)}")
-    if not action.requires_grad and bool((action == 0).all().item()):
+    params = _action_params(y0, action, D_PIXEL_MIN)
+    if params is None:
         return y0
-
-    a0 = action[:, 0].reshape(B, 1, 1, 1).float()
-    a1 = action[:, 1].reshape(B, 1, 1, 1).float()
-    a2 = action[:, 2].reshape(B, 1, 1, 1).float()
-
+    a0, a1, a2 = params
     y0_c = y0.float().clamp(0.0, 1.0)
     y, cb, cr = rgb_to_ycbcr(y0_c)
     gamma = torch.pow(2.0, -c_exp * a0)
@@ -145,24 +168,15 @@ def apply_pixel_only_plus_11(
                   a9:  chroma saturation scale (1 + 0.45 * a9)
                   a10: warm/cool tint shift (Cb -= 0.08*a10, Cr += 0.08*a10)
     """
-    B = y0.shape[0]
-    if action.ndim == 1:
-        action = action.unsqueeze(0).expand(B, -1)
-    if action.shape != (B, D_PIXEL_PLUS):
-        raise ValueError(f"Expected action shape ({B}, {D_PIXEL_PLUS}), got {tuple(action.shape)}")
-    if not action.requires_grad and bool((action == 0).all().item()):
+    a = _action_params(y0, action, D_PIXEL_PLUS)
+    if a is None:
         return y0
-
-    a = [action[:, i].reshape(B, 1, 1, 1).float() for i in range(D_PIXEL_PLUS)]
     x_c = x.float().clamp(0.0, 1.0)
     y0_c = y0.float().clamp(0.0, 1.0)
 
     # 1. Spatial (x, y0) blend
-    y_luma0, _, _ = rgb_to_ycbcr(y0_c)
-    gx = y_luma0[:, :, :, 1:] - y_luma0[:, :, :, :-1]
-    gy = y_luma0[:, :, 1:, :] - y_luma0[:, :, :-1, :]
-    gx = F.pad(gx, (0, 1, 0, 0), mode="replicate") if y_luma0.shape[-1] > 1 else torch.zeros_like(y_luma0)
-    gy = F.pad(gy, (0, 0, 0, 1), mode="replicate") if y_luma0.shape[-2] > 1 else torch.zeros_like(y_luma0)
+    y_luma0 = rgb_to_luma(y0_c)
+    gx, gy = _luma_grad(y_luma0)
     gmag = torch.sqrt(gx * gx + gy * gy + 1e-8)
     g_norm = gmag / (gmag.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-4) + 1e-4)
     g_norm = g_norm.clamp(0.0, 2.0) / 2.0
@@ -234,18 +248,11 @@ def _laplacian_pyramid_fusion(
         for _ in range(L - 1):
             gw.append(pyr_down(gw[-1]))
             gi.append(pyr_down(gi[-1]))
-        li = []
-        for lvl in range(L - 1):
-            li.append(gi[lvl] - pyr_up(gi[lvl + 1], gi[lvl].shape[-2:]))
-        li.append(gi[-1])
+        li = [cur - pyr_up(nxt, cur.shape[-2:]) for cur, nxt in zip(gi, gi[1:])]
         gauss_w.append(gw)
-        lap_img.append(li)
+        lap_img.append([*li, gi[-1]])
 
-    fused_pyr = []
-    for lvl in range(L):
-        acc = sum(gauss_w[k][lvl] * lap_img[k][lvl] for k in range(len(images)))
-        fused_pyr.append(acc)
-
+    fused_pyr = [sum(w[lvl] * lap[lvl] for w, lap in zip(gauss_w, lap_img, strict=True)) for lvl in range(L)]
     out = fused_pyr[-1]
     for lvl in range(L - 2, -1, -1):
         out = pyr_up(out, fused_pyr[lvl].shape[-2:]) + fused_pyr[lvl]
@@ -278,7 +285,7 @@ def mertens_single_image_fusion(
     for g in gammas:
         ik = _gamma(y0_c, g).clamp(0.0, 1.0)
         imgs.append(ik)
-        yk, _, _ = rgb_to_ycbcr(ik)
+        yk = rgb_to_luma(ik)
         c_k = F.conv2d(F.pad(yk, (1, 1, 1, 1), mode="replicate"), lap_k).abs()
         s_k = ik.std(dim=1, keepdim=True, unbiased=False)
         e_k = torch.exp(-0.5 * ((ik - mu_e) / sigma_e).square()).prod(dim=1, keepdim=True)
@@ -310,6 +317,12 @@ def classical_b1_candidates(
     y0_c = y0.float().clamp(0.0, 1.0)
 
     cands: List[Dict[str, object]] = [{"name": "b1_zero", "image": y0, "raw_image": y0}]
+    def uniform(low, high):
+        return torch.empty(1).uniform_(low, high, generator=rng).item()
+
+    def append(name, raw):
+        cands.append({"name": name, "image": raw.clamp(0.0, 1.0), "raw_image": raw})
+
     rem = max(0, n_samples - 1)
     n_blend = rem // 4
     n_gf = rem // 4
@@ -317,17 +330,16 @@ def classical_b1_candidates(
     n_mertens = rem - n_blend - n_gf - n_ycc
 
     # 1. Global / gradient-adaptive blend
-    y_luma, _, _ = rgb_to_ycbcr(y0_c)
-    gx = F.pad(y_luma[:, :, :, 1:] - y_luma[:, :, :, :-1], (0, 1, 0, 0), mode="replicate") if y_luma.shape[-1] > 1 else torch.zeros_like(y_luma)
-    gy = F.pad(y_luma[:, :, 1:, :] - y_luma[:, :, :-1, :], (0, 0, 0, 1), mode="replicate") if y_luma.shape[-2] > 1 else torch.zeros_like(y_luma)
+    y_luma, cby, cry = rgb_to_ycbcr(y0_c)
+    gx, gy = _luma_grad(y_luma)
     gn = torch.sqrt(gx * gx + gy * gy + 1e-8)
     gn = (gn / (gn.mean(dim=(-2, -1), keepdim=True) + 1e-4)).clamp(0.0, 2.0) / 2.0
     for i in range(n_blend):
-        a0 = float(torch.empty(1).uniform_(0.3, 1.25, generator=rng).item())
-        a1 = float(torch.empty(1).uniform_(-0.35, 0.35, generator=rng).item())
+        a0 = uniform(0.3, 1.25)
+        a1 = uniform(-0.35, 0.35)
         w = (a0 + a1 * gn).clamp(0.0, 1.35)
         raw = x_c + w * (y0_c - x_c)
-        cands.append({"name": f"b1_blend_{i}", "image": raw.clamp(0.0, 1.0), "raw_image": raw})
+        append(f"b1_blend_{i}", raw)
 
     # 2. Guided-filter frequency split
     base_y0 = guided_filter_gray(y_luma, y0_c, radius=16, eps=0.01)
@@ -335,32 +347,28 @@ def classical_b1_candidates(
     det_y0 = y0_c - base_y0
     det_x = x_c - base_x
     for i in range(n_gf):
-        ab = float(torch.empty(1).uniform_(0.4, 1.15, generator=rng).item())
-        ad = float(torch.empty(1).uniform_(0.5, 1.45, generator=rng).item())
-        bd = float(torch.empty(1).uniform_(-0.2, 0.45, generator=rng).item())
+        ab = uniform(0.4, 1.15)
+        ad = uniform(0.5, 1.45)
+        bd = uniform(-0.2, 0.45)
         raw = ab * base_y0 + (1.0 - ab) * base_x + ad * det_y0 + bd * det_x
-        cands.append({"name": f"b1_gf_{i}", "image": raw.clamp(0.0, 1.0), "raw_image": raw})
+        append(f"b1_gf_{i}", raw)
 
     # 3. YCbCr luma/chroma split
-    yx, cbx, crx = rgb_to_ycbcr(x_c)
-    yy, cby, cry = rgb_to_ycbcr(y0_c)
+    _, cbx, crx = rgb_to_ycbcr(x_c)
     for i in range(n_ycc):
-        gm = float(torch.empty(1).uniform_(0.65, 1.55, generator=rng).item())
-        cs = float(torch.empty(1).uniform_(0.70, 1.35, generator=rng).item())
-        cmix = float(torch.empty(1).uniform_(0.0, 1.0, generator=rng).item())
-        y_m = torch.pow(yy.clamp(0.0, 1.0), gm)
+        gm = uniform(0.65, 1.55)
+        cs = uniform(0.70, 1.35)
+        cmix = uniform(0.0, 1.0)
+        y_m = torch.pow(y_luma.clamp(0.0, 1.0), gm)
         cb_m = (cmix * cbx + (1.0 - cmix) * cby) * cs
         cr_m = (cmix * crx + (1.0 - cmix) * cry) * cs
-        raw = ycbcr_to_rgb(y_m, cb_m, cr_m)
-        cands.append({"name": f"b1_ycc_{i}", "image": raw.clamp(0.0, 1.0), "raw_image": raw})
+        append(f"b1_ycc_{i}", ycbcr_to_rgb(y_m, cb_m, cr_m))
 
     # 4. Single-image K=5 Mertens exposure fusion
     for i in range(n_mertens):
-        mu_e = float(torch.empty(1).uniform_(0.30, 0.70, generator=rng).item())
-        wc = float(torch.empty(1).uniform_(0.2, 1.8, generator=rng).item())
-        ws = float(torch.empty(1).uniform_(0.2, 1.8, generator=rng).item())
-        we = float(torch.empty(1).uniform_(0.2, 1.8, generator=rng).item())
+        mu_e = uniform(0.30, 0.70)
+        wc, ws, we = (uniform(0.2, 1.8) for _ in range(3))
         raw = mertens_single_image_fusion(y0_c, mu_e=mu_e, w_c=wc, w_s=ws, w_e=we, clamp=False)
-        cands.append({"name": f"b1_mertens_{i}", "image": raw.clamp(0.0, 1.0), "raw_image": raw})
+        append(f"b1_mertens_{i}", raw)
 
     return cands

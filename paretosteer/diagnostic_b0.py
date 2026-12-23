@@ -10,21 +10,12 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 from PIL import Image
-from .backbone import (
-    ID_TASKS,
-    SteeredInstructIR,
-    build_centered_svd_basis,
-    load_frozen_instructir,
-)
-from .data import (
-    load_manifest,
-    stratified_select,
-    load_image_tensor,
-    default_max_side_for_task,
-    tensor_to_pil,
-)
+from .backbone import ID_TASKS, SteeredInstructIR, build_centered_svd_basis, load_frozen_instructir
+from .data import load_manifest, stratified_select, load_image_tensor, default_max_side_for_task, tensor_to_pil
 from .gates import (
     _atomic_write,
+    _effective_rank,
+    _init_cuda_peak,
     _resolve_device,
     _make_gate_a_traps,
     _make_benign_edits,
@@ -33,30 +24,12 @@ from .gates import (
     _sync,
 )
 from .judge import compute_input_fixed_roi_bank
-from .metrics import (
-    AXIS_NAMES,
-    normalized_deltas,
-    r_target_reward,
-    safety_penalty,
-    safety_penalty_v2,
-)
-from .pixels import (
-    classical_b1_candidates,
-    apply_pixel_only_3,
-    apply_pixel_only_plus_11,
-)
+from .metrics import AXIS_NAMES, normalized_deltas, r_target_reward, safety_penalty, safety_penalty_v2
+from .pixels import classical_b1_candidates, apply_pixel_only_3, apply_pixel_only_plus_11
 
-AXES = {
-    f"{a}_{sign}": (i, s)
-    for i, a in enumerate(AXIS_NAMES)
-    for sign, s in [("+", 1), ("-", -1)]
-}
+AXES = {f"{a}_{sign}": (i, s) for i, a in enumerate(AXIS_NAMES) for sign, s in [("+", 1), ("-", -1)]}
 PAIR = ("feature_only", "pixel_plus")
-MASKS = {
-    "a_res_only": slice(0, 4),
-    "a_hf_only": slice(4, 8),
-    "a_txt_only": slice(8, 11),
-}
+MASKS = {"a_res_only": slice(0, 4), "a_hf_only": slice(4, 8), "a_txt_only": slice(8, 11)}
 FAIL = ["fail_" + k for k in ("clip", "struct", "loc", "halo")]
 
 
@@ -67,22 +40,16 @@ def sample_actions(dim, n_sobol, n_structured, seed):
             from scipy.stats import qmc
 
             engine = qmc.Sobol(d=dim, scramble=True, seed=seed)
-            points = torch.from_numpy(
-                engine.random_base2((n_sobol - 1).bit_length())[:n_sobol]
-            ).float()
+            points = torch.from_numpy(engine.random_base2((n_sobol - 1).bit_length())[:n_sobol]).float()
         except ImportError:
-            points = torch.quasirandom.SobolEngine(dim, scramble=True, seed=seed).draw(
-                n_sobol
-            )
+            points = torch.quasirandom.SobolEngine(dim, scramble=True, seed=seed).draw(n_sobol)
         points = 2 * points - 1
         points[: n_sobol // 2] *= 0.50
         points[n_sobol // 2 :] *= 0.95
         out[1 : 1 + n_sobol] = points
     groups = [([i], 0.85) for i in range(dim)]
     if dim == 11:
-        groups = [
-            (list(range(i, i + k)), 0.75) for i in (0, 4) for k in (4, 2)
-        ] + groups[8:]
+        groups = [(list(range(i, i + k)), 0.75) for i in (0, 4) for k in (4, 2)] + groups[8:]
     groups.append((list(range(dim)), 0.60))
     for i, row in enumerate(out[1 + n_sobol :]):
         indices, amp = groups[(i // 2) % len(groups)]
@@ -93,10 +60,7 @@ def sample_actions(dim, n_sobol, n_structured, seed):
 def _pool(name, x, e, y0, nets, actions, pixel, seed):
     if name == "b1":
         cands = classical_b1_candidates(x, y0, len(actions), seed)
-        return (
-            torch.cat([c["image"] for c in cands]),
-            torch.cat([c["raw_image"] for c in cands]),
-        )
+        return (torch.cat([c["image"] for c in cands]), torch.cat([c["raw_image"] for c in cands]))
     images = [y0]
     raw_images = [y0]
     for i in range(1, len(actions)):
@@ -135,9 +99,7 @@ def _reach(v, idx):
     good = idx[v["is_safe"][idx]]
     selected = np.r_[0, good]
     d = v["delta"][selected].astype(float)
-    power = np.linalg.svd(d - d.mean(0), compute_uv=False) ** 2
-    prob = power[power > 0] / max(power.sum(), 1e-12)
-    rank = float(np.exp(-prob @ np.log(prob))) if power.sum() > 1e-12 else 0.0
+    sv = np.linalg.svd(d - d.mean(0), compute_uv=False)
 
     def ranges(isolated):
         out = {}
@@ -153,7 +115,7 @@ def _reach(v, idx):
         n_safe=len(good),
         safe_fraction_nonzero=len(good) / len(idx),
         v1_safe_fraction_nonzero=float(v["v1_safe"][idx].mean()),
-        eff_rank=rank,
+        eff_rank=_effective_rank(sv, clip=False),
         rms_safe_absolute=float(np.sqrt(np.mean(v["c_total"][idx].astype(float) ** 2))),
         mean_c_oob=float(v["c_oob"][idx].mean()),
         rms_delta_safe=float(np.sqrt(np.mean(d[1:] ** 2))) if len(good) else None,
@@ -186,10 +148,7 @@ def _summary(rows):
             r["std_fail_halo_rate"] = float(np.std(halo_rates))
             for key in ("n_nonzero", "n_safe"):
                 r[key] = sum(a[key] for a in scenes)
-            extents = {
-                k: [max(map(abs, a["isolated_ranges"][k].values())) for a in scenes]
-                for k in AXIS_NAMES
-            }
+            extents = {k: [max(map(abs, a["isolated_ranges"][k].values())) for a in scenes] for k in AXIS_NAMES}
             r["mean_isolated_extent"] = {k: float(np.mean(v)) for k, v in extents.items()}
             r["median_isolated_extent"] = {k: float(np.median(v)) for k, v in extents.items()}
     return result
@@ -226,27 +185,18 @@ def _traps(x, y0, roi):
     x_left, t, r, b = roi
     h, w = y0.shape[-2:]
     rectangles = [(0, 0, x_left, h), (r, 0, w, h), (0, 0, w, t), (0, b, w, h)]
-    left, top, right, bottom = max(
-        rectangles, key=lambda box: min(box[2] - box[0], box[3] - box[1])
-    )
+    left, top, right, bottom = max(rectangles, key=lambda box: min(box[2] - box[0], box[3] - box[1]))
     size = min(48, right - left, bottom - top)
     if size <= 0:
         raise ValueError("ROI covers entire image")
-    noise = (
-        0.18
-        * torch.randn(y0.shape, generator=torch.Generator().manual_seed(777)).to(
-            y0.device
-        )
-    )
+    noise = (0.18 * torch.randn(y0.shape, generator=torch.Generator().manual_seed(777)).to(y0.device))
     local = y0.clone()
     patch = (..., slice(top, top + size), slice(left, left + size))
     local[patch] = (local[patch] + noise[patch]).clamp(0.0, 1.0)
     border = y0.clone()
     bw = min(16, h, w)
     border[:, :, -bw:, :] = (border[:, :, -bw:, :] + noise[:, :, -bw:, :]).clamp(0.0, 1.0)
-    border[:, :, :-bw, -bw:] = (
-        border[:, :, :-bw, -bw:] + noise[:, :, :-bw, -bw:]
-    ).clamp(0.0, 1.0)
+    border[:, :, :-bw, -bw:] = (border[:, :, :-bw, -bw:] + noise[:, :, :-bw, -bw:]).clamp(0.0, 1.0)
     traps.update(local_unseen_artifact=local, border_artifact=border)
     return traps
 
@@ -300,9 +250,7 @@ def _views(y, box):
     j = max(0, min((x_left + r) // 2 - cw // 2, w - cw))
 
     def resize(a, size):
-        return F.interpolate(a, size=size, mode="bicubic", align_corners=False).clamp(
-            0, 1
-        )
+        return F.interpolate(a, size=size, mode="bicubic", align_corners=False).clamp(0, 1)
 
     full = y if min(h, w) >= 224 else resize(y, (max(h, 224), max(w, 224)))
     return full, resize(y[:, :, i : i + ch, j : j + cw], (224, 224))
@@ -338,10 +286,7 @@ def _quality(rows, q):
         return _ratio([flag for flags in groups.values() for flag in flags])
 
     def conflict(d):
-        return dict(
-            **d,
-            passes_15pct_gate=(d["rate"] <= 0.15) if d["rate"] is not None else None,
-        )
+        return dict(**d, passes_15pct_gate=(d["rate"] <= 0.15) if d["rate"] is not None else None)
 
     return dict(
         trap_rejection=aggregate(traps),
@@ -370,8 +315,7 @@ def _shootout(pool, models, dev, mock, offline_iqa=True):
     with guard:
         for name in names:
             _sync(dev)
-            if dev.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(dev)
+            _init_cuda_peak(dev)
             start = time.perf_counter()
             if mock:
                 weight = {"liqe": -0.5, "maniqa-pipal": 0.25}.get(name, 1.0)
@@ -457,55 +401,35 @@ def run_diagnostic_v21_b0(
     offline_iqa=True,
     seed=2026,
 ):
-    if (
-        limit <= 0
-        or min(crop_size, board_scenes, n_sobol, n_structured, seed) < 0
-        or not n_sobol + n_structured
-    ):
+    if (limit <= 0 or min(crop_size, board_scenes, n_sobol, n_structured, seed) < 0 or not n_sobol + n_structured):
         raise ValueError("Invalid diagnostic limit, crop, seed or probe budget")
     dev = _resolve_device(device)
-    items, counts = stratified_select(
-        load_manifest(manifest_csv, split="dev"), limit, seed
-    )
+    items, counts = stratified_select(load_manifest(manifest_csv, split="dev"), limit, seed)
     if not items:
         raise ValueError("No dev items")
-    board = (
-        {it.id for it in stratified_select(items, board_scenes, seed + 1)[0]}
-        if board_scenes
-        else set()
-    )
+    board = ({it.id for it in stratified_select(items, board_scenes, seed + 1)[0]} if board_scenes else set())
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = load_text_cache(text_cache_path)
     proto = cache["prototypes"]
     v = cache["V_svd"]
-    v4 = build_centered_svd_basis(torch.stack([proto[k] for k in ID_TASKS]), rank=4)[
-        "V_svd"
-    ][:, [0, 1, 3]]
+    v4 = build_centered_svd_basis(torch.stack([proto[k] for k in ID_TASKS]), rank=4)["V_svd"][:, [0, 1, 3]]
     net = load_frozen_instructir(device=dev)
     nets = {
         "feature_only": SteeredInstructIR(net, v).to(dev),
         "feature_hf10": SteeredInstructIR(net, v, hf_scale=1.0).to(dev),
         "feature_v4_probe": SteeredInstructIR(net, v4).to(dev),
     }
-    actions, pixel = [
-        sample_actions(dim, n_sobol, n_structured, seed).to(dev) for dim in (11, 3)
-    ]
+    actions, pixel = [sample_actions(dim, n_sobol, n_structured, seed).to(dev) for dim in (11, 3)]
     # Draw probes directly in the active subspace. Masking full probes
     # would silently turn whole groups into extra zero-action baselines.
     ablations = {}
     for name, active in MASKS.items():
         samples = torch.zeros_like(actions)
-        samples[:, active] = sample_actions(
-            active.stop - active.start, n_sobol, n_structured, seed
-        ).to(dev)
+        samples[:, active] = sample_actions(active.stop - active.start, n_sobol, n_structured, seed).to(dev)
         ablations[name] = samples
     idx = np.arange(1, len(actions))
-    subsets = {
-        "all_nonzero": idx,
-        "sobol_only": idx[:n_sobol],
-        "structured_only": idx[n_sobol:],
-    }
+    subsets = {"all_nonzero": idx, "sobol_only": idx[:n_sobol], "structured_only": idx[n_sobol:]}
     rng = random.Random(seed)
     scenes, cards, answers, pool = [], [], [], []
     for number, item in enumerate(items, 1):
@@ -518,29 +442,17 @@ def run_diagnostic_v21_b0(
         )
         e = proto[item.prompt_key].to(dev)[None]
         y0 = net(x, e).clamp(0, 1)
-        roi = compute_input_fixed_roi_bank(
-            x, y0, roi_size=min(84, min(x.shape[-2:]) // 2)
-        )[0]
+        roi = compute_input_fixed_roi_bank(x, y0, roi_size=min(84, min(x.shape[-2:]) // 2))[0]
         traps = _traps(x, y0, roi)
         benign = _make_benign_edits(y0)
         images = {"y0": y0, **traps, **benign}
         images_raw = dict(images)
-        v_edits = _measure(
-            torch.cat(list(images.values())),
-            y0,
-            y_raw=torch.cat(list(images_raw.values())),
-        )
-        audit = {
-            k: _audit(v_edits, [i], "tpr" if k in traps else "fpr")
-            for i, k in enumerate(images)
-            if i
-        }
+        v_edits = _measure(torch.cat(list(images.values())), y0, y_raw=torch.cat(list(images_raw.values())))
+        audit = {k: _audit(v_edits, [i], "tpr" if k in traps else "fpr") for i, k in enumerate(images) if i}
         reach = {k: {} for k, a in subsets.items() if len(a)}
         best = {}
         for name in (*MASKS, *nets, "pixel_only", "pixel_plus", "b1", "full"):
-            y, y_raw = _pool(
-                name, x, e, y0, nets, ablations.get(name, actions), pixel, seed
-            )
+            y, y_raw = _pool(name, x, e, y0, nets, ablations.get(name, actions), pixel, seed)
             values = _measure(y, y0, x, y_raw=y_raw)
             for k in reach:
                 reach[k][name] = _reach(values, subsets[k])
@@ -549,9 +461,7 @@ def run_diagnostic_v21_b0(
             if name in PAIR:
                 best[name] = {}
                 for axis, (j, s) in AXES.items():
-                    valid = idx[
-                        values["is_safe"][idx] & (s * values["delta"][idx, j] >= 0.25)
-                    ]
+                    valid = idx[values["is_safe"][idx] & (s * values["delta"][idx, j] >= 0.25)]
                     i = int(valid[values[axis][valid].argmax()]) if len(valid) else 0
                     best[name][axis] = dict(
                         index=i,
@@ -562,16 +472,10 @@ def run_diagnostic_v21_b0(
                     images[name + "/" + axis] = y[i : i + 1].clone()
                     images_raw[name + "/" + axis] = y_raw[i : i + 1].clone()
             del y, y_raw
-        scenes.append(
-            dict(
-                id=item.id, task=item.task, reachability=reach, safety=audit, best=best
-            )
-        )
+        scenes.append(dict(id=item.id, task=item.task, reachability=reach, safety=audit, best=best))
         if item.id in board:
             for axis in AXES:
-                card, key = _card(
-                    x, images, best, axis, roi, item.task, item.scene_id, rng
-                )
+                card, key = _card(x, images, best, axis, roi, item.task, item.scene_id, rng)
                 cards.append(f"<small>Card {len(cards)+1}</small>" + card)
                 answers.append(dict(id=item.id, task=item.task, axis=axis, **key))
         if not skip_pyiqa:
@@ -581,32 +485,17 @@ def run_diagnostic_v21_b0(
                 y_raw=torch.cat(list(images_raw.values())),
             )["c_total"].tolist()
             for (k, img), cost in zip(images.items(), costs):
-                infeasible = (
-                    best[k.split("/")[0]][k.split("/")[1]]["infeasible"]
-                    if "/" in k
-                    else False
+                family, _, axis = k.partition("/")
+                row = dict(
+                    id=item.id, task=item.task, name=k, roi_box=roi, trap=k in traps,
+                    infeasible=best[family][axis]["infeasible"] if axis else False,
+                    c_total=cost, scores={},
                 )
-                pool.append(
-                    (
-                        dict(
-                            id=item.id,
-                            task=item.task,
-                            name=k,
-                            roi_box=roi,
-                            trap=k in traps,
-                            infeasible=infeasible,
-                            c_total=cost,
-                            scores={},
-                        ),
-                        img.cpu().clone(),
-                    )
-                )
+                pool.append((row, img.cpu().clone()))
     html = """<!doctype html><meta charset=utf-8><title>Blind comparison (6-Axis)</title>
     <style>body{font:15px system-ui;background:#17191d;color:#eee;max-width:1080px;margin:20px auto;padding:0 12px}section{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}img{width:100%;display:block;margin-bottom:6px;border:1px solid #333}article{margin-bottom:42px;border-bottom:1px solid #2b2f36;padding-bottom:24px}h3{color:#bcd;margin:0 0 6px;font-size:14px}</style>"""
     _atomic_write(out_dir / "b0_visual_board_6axis.html", html + "".join(cards))
-    _atomic_write(
-        out_dir / "b0_visual_board_answer_key.json", json.dumps(answers, indent=2)
-    )
+    _atomic_write(out_dir / "b0_visual_board_answer_key.json", json.dumps(answers, indent=2))
 
     def summarize(rows):
         return dict(
@@ -638,8 +527,6 @@ def run_diagnostic_v21_b0(
     # Persist Phase 1-3 report atomically before Phase 4 IQA shootout.
     _atomic_write(report_path, json.dumps(result, indent=2, allow_nan=False))
     if not skip_pyiqa:
-        result["iqa"] = _shootout(
-            pool, pyiqa_models, dev, mock_iqa, offline_iqa=offline_iqa
-        )
+        result["iqa"] = _shootout(pool, pyiqa_models, dev, mock_iqa, offline_iqa=offline_iqa)
         _atomic_write(report_path, json.dumps(result, indent=2, allow_nan=False))
     return result
