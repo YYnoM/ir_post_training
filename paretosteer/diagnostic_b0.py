@@ -1,5 +1,3 @@
-"""Dev-only reachability, safety, blind board and cached IQA audit."""
-
 import json
 import math
 import random
@@ -421,8 +419,6 @@ def run_diagnostic_v21_b0(
         "feature_v4_probe": SteeredInstructIR(net, v4).to(dev),
     }
     actions, pixel = [sample_actions(dim, n_sobol, n_structured, seed).to(dev) for dim in (11, 3)]
-    # Draw probes directly in the active subspace. Masking full probes
-    # would silently turn whole groups into extra zero-action baselines.
     ablations = {}
     for name, active in MASKS.items():
         samples = torch.zeros_like(actions)
@@ -524,7 +520,6 @@ def run_diagnostic_v21_b0(
         iqa=None,
     )
     report_path = out_dir / "diagnostic_b0_report.json"
-    # Persist Phase 1-3 report atomically before Phase 4 IQA shootout.
     _atomic_write(report_path, json.dumps(result, indent=2, allow_nan=False))
     if not skip_pyiqa:
         result["iqa"] = _shootout(pool, pyiqa_models, dev, mock_iqa, offline_iqa=offline_iqa)

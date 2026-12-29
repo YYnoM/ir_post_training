@@ -29,6 +29,7 @@ runs/
 result/
 results/
 logs/
+verifications/artifacts/
 *.log
 *.local.csv
 

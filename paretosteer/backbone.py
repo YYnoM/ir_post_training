@@ -1,9 +1,3 @@
-"""Frozen InstructIR wrapper (D=11 pure internal steering) and zero-anchored policy.
-
-Strictly read-only with respect to upstream InstructIR/ files. Never mutates or
-replaces backbone weights, and never reuses decoder caches across steered actions.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -28,9 +22,9 @@ ALL_PROMPT_KEYS: Tuple[str, ...] = (*ID_TASKS, "enhancement", "sr", "ambiguous")
 
 D_RES = 4
 D_HF = 4
-D_SHARED = D_RES + D_HF  # 8 internal controls shared conceptually with U-Net backbones
-D_EXT = 3                # 3 InstructIR-only spherical text-tangent controls
-D_INTERNAL = D_SHARED + D_EXT  # 11 pure internal controls (zero pixel post-processing)
+D_SHARED = D_RES + D_HF
+D_EXT = 3
+D_INTERNAL = D_SHARED + D_EXT
 
 UPSTREAM_ASSET_FILES: Tuple[str, ...] = (
     "configs/eval5d.yml",
@@ -67,7 +61,6 @@ def _ensure_instructir_path(root: Path = INSTRUCTIR_ROOT) -> None:
 
 
 def load_frozen_instructir(device: Optional[torch.device | str] = None, root: Path = INSTRUCTIR_ROOT) -> nn.Module:
-    """Strictly load frozen InstructIR-7d in native FP32 eval mode."""
     _ensure_instructir_path(root)
     from models.instructir import create_model
 
@@ -89,7 +82,6 @@ def load_frozen_instructir(device: Optional[torch.device | str] = None, root: Pa
 
 
 def _canonicalize_basis_signs(V: torch.Tensor) -> torch.Tensor:
-    """Deterministic sign fix: make largest-magnitude entry of each column positive."""
     V = V.clone()
     for col in range(V.shape[1]):
         idx = int(V[:, col].abs().argmax().item())
@@ -103,7 +95,6 @@ def build_centered_svd_basis(
     rank: int = D_EXT,
     seed: int = 1337,
 ) -> Dict[str, torch.Tensor]:
-    """Compute centered 5-task SVD top-k orthonormal basis plus Haar random control basis."""
     if prototypes_5.shape != (5, 256):
         raise ValueError(f"Expected (5, 256) ID task prototypes, got {tuple(prototypes_5.shape)}")
     e5 = F.normalize(prototypes_5.float(), p=2, dim=-1)
@@ -111,12 +102,10 @@ def build_centered_svd_basis(
     _, S, Vh = torch.linalg.svd(centered, full_matrices=False)
     V_svd = _canonicalize_basis_signs(Vh[:rank].T.contiguous())
 
-    # Explained variance over centered 5-task matrix (max rank 4)
     energy = S.square()
     total_energy = energy.sum().clamp_min(1e-12)
     explained_ratio = (energy[:rank] / total_energy).float()
 
-    # Matched Haar random orthonormal basis for mandatory basis ablation
     rng = torch.Generator(device="cpu").manual_seed(seed)
     G = torch.randn((256, rank), generator=rng, dtype=torch.float32)
     Q, R = torch.linalg.qr(G, mode="reduced")
@@ -139,7 +128,6 @@ def tangent_diagnostics(
     prototypes: Dict[str, torch.Tensor],
     V: torch.Tensor,
 ) -> Dict[str, Dict[str, object]]:
-    """Measure tangent singular values and sigmoid-saturated ICB Jacobian rank per prompt."""
     V_f = V.float().cpu()
     icbs = list(net.enc_cond) + list(net.dec_cond)
     icb_names = [f"enc_cond.{i}" for i in range(len(net.enc_cond))] + [
@@ -148,7 +136,7 @@ def tangent_diagnostics(
     report: Dict[str, Dict[str, object]] = {}
     for key, emb in prototypes.items():
         e = F.normalize(emb.float().cpu().reshape(-1), p=2, dim=0)
-        proj = V_f - torch.outer(e, e @ V_f)  # P_e V, shape (256, 3)
+        proj = V_f - torch.outer(e, e @ V_f)
         s_tan = torch.linalg.svdvals(proj)
         layer_ranks = {}
         for name, icb in zip(icb_names, icbs, strict=True):
@@ -156,7 +144,7 @@ def tangent_diagnostics(
             b = icb.fc.bias.detach().float().cpu()
             sig = torch.sigmoid(W @ e + b)
             sig_prime = sig * (1.0 - sig)
-            J = sig_prime.unsqueeze(1) * (W @ proj)  # diag(sigmoid'(We+b)) W P_e V
+            J = sig_prime.unsqueeze(1) * (W @ proj)
             sv = torch.linalg.svdvals(J)
             p = sv.square()
             p_sum = p.sum().clamp_min(1e-12)
@@ -183,7 +171,6 @@ def build_text_cache(
     seed: int = 1337,
     root: Path = INSTRUCTIR_ROOT,
 ) -> Path:
-    """Encode sample prompts on CPU, compute centered 5-task SVD basis, and save cache."""
     _ensure_instructir_path(root)
     from text.models import LMHead, mean_pooling
     from transformers import AutoModel, AutoTokenizer
@@ -237,26 +224,17 @@ def build_text_cache(
 
 
 def spherical_steer(e: torch.Tensor, a_txt: torch.Tensor, V: torch.Tensor, r_max: float = 0.6) -> torch.Tensor:
-    """Guarded FP32 spherical exponential map on unit sphere S^255.
-
-    Properties:
-      - Bit-exact e_new == e when a_txt == 0 (zero normalization drift).
-      - Strictly unit norm ||e_new||_2 == 1.
-      - Bounded angular displacement r_eff = r_max * tanh(r / r_max) < r_max.
-      - Zero division by ||v|| and zero backward NaN at v == 0.
-    """
     orig_dtype = e.dtype
     with torch.amp.autocast(device_type=e.device.type, enabled=False):
         e_f = e.float()
         a_f = a_txt.float()
         V_f = V.float().to(device=e.device)
 
-        u_vec = a_f @ V_f.T  # (B, 256)
-        v = u_vec - (u_vec * e_f).sum(dim=-1, keepdim=True) * e_f  # exact tangent <v, e> = 0
-        r_sq = (v * v).sum(dim=-1, keepdim=True)  # (B, 1)
+        u_vec = a_f @ V_f.T
+        v = u_vec - (u_vec * e_f).sum(dim=-1, keepdim=True) * e_f
+        r_sq = (v * v).sum(dim=-1, keepdim=True)
 
         small = r_sq < 1e-8
-        # Guard BEFORE sqrt so discarded branch never sees 0 in forward or backward
         r_safe = torch.sqrt(torch.where(small, torch.ones_like(r_sq), r_sq))
         scale = torch.where(small, 1.0 - r_sq / (3.0 * r_max * r_max), (r_max * torch.tanh(r_safe / r_max)) / r_safe)
         v_scaled = scale * v
@@ -274,15 +252,6 @@ def spherical_steer(e: torch.Tensor, a_txt: torch.Tensor, V: torch.Tensor, r_max
 
 
 class SteeredInstructIR(nn.Module):
-    """Pure internal feature-steered wrapper over frozen InstructIR (D=11).
-
-    Action vector a in (-1, +1)^11:
-      - a[:, 0:4]:  paired scale residual gains on enc_cond[s] & dec_cond[3 - s]
-                    out = icb(x, e_new); x = out + (0.5 * a_res) * (out - x)
-      - a[:, 4:8]:  high-frequency skip gains via replicate-padded 3x3 binomial filter
-                    skip = skip + (0.5 * a_hf) * (skip - low)  (skip_low = 1.0 locked)
-      - a[:, 8:11]: spherical tangent text steering on persisted 256x3 basis V
-    """
 
     def __init__(
         self,
@@ -304,9 +273,7 @@ class SteeredInstructIR(nn.Module):
         self.r_max = float(r_max)
 
     def _hf_skip(self, skip: torch.Tensor, a_hf_s: torch.Tensor) -> torch.Tensor:
-        """Apply locked-low-frequency HF modulation; exact identity when a_hf_s == 0."""
         g = (self.hf_scale * a_hf_s).reshape(-1, 1, 1, 1).to(skip.dtype)
-        # Fast exact zero skip when entire batch has zero HF gain at this scale
         if not a_hf_s.requires_grad and bool((a_hf_s == 0).all().item()):
             return skip
         C = skip.shape[1]
@@ -323,7 +290,6 @@ class SteeredInstructIR(nn.Module):
         txtembd: torch.Tensor,
         a_res_s: torch.Tensor,
     ) -> torch.Tensor:
-        """Scale exact net ICB residual (out - x) without double-adding x."""
         out = icb(x, txtembd)
         if not a_res_s.requires_grad and bool((a_res_s == 0).all().item()):
             return out
@@ -354,7 +320,6 @@ class SteeredInstructIR(nn.Module):
         if action.shape != (B, D_INTERNAL):
             raise ValueError(f"Expected action shape ({B}, {D_INTERNAL}), got {tuple(action.shape)}")
 
-        # Explicit exact bypass when entire batch has zero action and no grad needed
         if not action.requires_grad and bool((action == 0).all().item()):
             return self.backbone(inp, txtembd)
 
@@ -382,7 +347,7 @@ class SteeredInstructIR(nn.Module):
         for j, (decoder, up, enc_skip, dec_mod) in enumerate(
             zip(net.decoders, net.ups, reversed(encs), net.dec_cond, strict=True)
         ):
-            scale_idx = 3 - j  # dec_cond[0] pairs with enc_cond[3] (256ch) down to dec_cond[3] <-> enc_cond[0] (32ch)
+            scale_idx = 3 - j
             skip_mod = self._hf_skip(enc_skip, a_hf[:, scale_idx])
             x = decoder(up(x) + skip_mod)
             x = self._steered_icb(dec_mod, x, e_steered, a_res[:, scale_idx])
@@ -392,11 +357,6 @@ class SteeredInstructIR(nn.Module):
 
 
 class StandaloneImageEncoder(nn.Module):
-    """Deterministic lightweight image encoder Phi_img(x) with zero Dropout/BatchNorm.
-
-    Downsamples input x to a fixed 128x128 spatial grid before feature extraction so
-    deployment overhead stays bounded even on high-resolution inputs.
-    """
 
     def __init__(self, out_dim: int = 128, grid_size: int = 128) -> None:
         super().__init__()
@@ -406,7 +366,6 @@ class StandaloneImageEncoder(nn.Module):
         for src, dst in zip(channels, channels[1:]):
             layers.extend((nn.Conv2d(src, dst, 3, stride=2, padding=1), nn.SiLU()))
         self.conv = nn.Sequential(*layers)
-        # 64 mean + 64 std + 6 global low-level summary stats = 134 -> out_dim
         self.proj = nn.Sequential(nn.Linear(64 * 2 + 6, out_dim), nn.LayerNorm(out_dim), nn.SiLU())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -420,26 +379,17 @@ class StandaloneImageEncoder(nn.Module):
         mu = feat.mean(dim=(-2, -1))
         sd = feat.std(dim=(-2, -1), unbiased=False)
 
-        # Compact global luma / contrast / RGB stats computed at fixed 128x128 grid
         y = rgb_to_luma(x_small)[:, 0]
         y_mean = y.mean(dim=(-2, -1)).unsqueeze(-1)
         y_std = y.std(dim=(-2, -1), unbiased=False).unsqueeze(-1)
         hf_mad = _hh1_mad(y).unsqueeze(-1)
-        rgb_mean = x_small.mean(dim=(-2, -1))  # (B, 3)
+        rgb_mean = x_small.mean(dim=(-2, -1))
 
         vec = torch.cat([mu, sd, y_mean, y_std, hf_mad, rgb_mean], dim=-1)
         return self.proj(vec)
 
 
 class ZeroAnchoredPolicy(nn.Module):
-    """Deterministic zero-anchored preference steering policy.
-
-    z(x, e, u) = g_theta(Phi_img(x), e, u) - g_theta(Phi_img(x), e, 0)
-    a(x, e, u) = tanh(z(x, e, u))
-
-    Contains ZERO Dropout and ZERO BatchNorm so u = 0 cancels bit-exact during both
-    training and deployment.
-    """
 
     def __init__(
         self,
@@ -465,7 +415,6 @@ class ZeroAnchoredPolicy(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_dim, action_dim),
         )
-        # Small near-zero output initialization for smooth early exploration
         nn.init.normal_(self.mlp[-1].weight, mean=0.0, std=1e-2)
         nn.init.zeros_(self.mlp[-1].bias)
 

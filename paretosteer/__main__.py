@@ -1,5 +1,3 @@
-"""CLI entry point for ParetoSteer v2.1 Gate A & Gate B feasibility suite."""
-
 from __future__ import annotations
 
 import argparse
@@ -15,14 +13,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m paretosteer", description="ParetoSteer v2.1 Gate A/B CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # 1. text cache
     pt = sub.add_parser("text", help="Encode prompts and compute centered 5-task SVD basis + ICB rank audit")
     pt.add_argument("--cache", type=Path, default=Path("runs/text_v2.pt"))
     pt.add_argument("--encoder", type=str, default="TaylorAI/bge-micro-v2")
     pt.add_argument("--revision", type=str, default=None)
     pt.add_argument("--seed", type=int, default=1337)
 
-    # 2. prepare input-only manifest
     pp = sub.add_parser("prepare", help="Create scene-grouped input-only CSV manifest from image folder")
     pp.add_argument("root_dir", type=Path)
     pp.add_argument("dest_csv", type=Path)
@@ -30,19 +26,16 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--confirm-ratio", type=float, default=0.25)
     pp.add_argument("--allow-benchmark-names", action="store_true")
 
-    # 3. bench
     pb = sub.add_parser("bench", help="Benchmark implemented forward, policy, and VLM duel latency + VRAM")
     pb.add_argument("--out", type=Path, default=Path("runs/bench"))
     pb.add_argument("--steps", type=int, default=20)
 
-    # 4. gate-a
     pa = sub.add_parser("gate-a", help="Run Gate A (VLM trap/consistency calibration, C_struct ROC & sigma sweep)")
     pa.add_argument("--out", type=Path, default=Path("runs/gate_a"))
     pa.add_argument("--limit", type=int, default=32)
     pa.add_argument("--sigma-scenes", type=int, default=8)
     pa.add_argument("--seed", type=int, default=123)
 
-    # 5. gate-b
     pg = sub.add_parser("gate-b", help="Run Gate B (Reachability H_x, balanced 8-survivor search & unscreened audit)")
     pg.add_argument("--out", type=Path, default=Path("runs/gate_b"))
     pg.add_argument("--limit", type=int, default=24)
@@ -60,9 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--mock-judge", action="store_true")
         command.add_argument("--judge-device")
 
+    check_models = "liqe,maniqa-pipal,musiq,topiq_nr"
     models = "topiq_nr,liqe,maniqa-pipal"
     check = sub.add_parser("check-pyiqa-cache")
-    check.add_argument("--models", default=models)
+    check.add_argument("--models", default=check_models)
     check.add_argument("--device", default="cpu")
     mode = check.add_mutually_exclusive_group(required=True)
     for flag in ("prepare", "offline"):
@@ -79,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     for flag, value in zip(("crop", "limit", "n-sobol", "n-structured", "board-scenes", "seed"),
                            (256, 20, 48, 16, 10, 2026)):
         diag.add_argument("--" + flag, type=int, default=value)
+    from .losses import LIGHT_OBJECTIVES
     from .train_lora import PREF_LOSSES
 
     for mode in ("light", "pref"):
@@ -91,41 +86,65 @@ def build_parser() -> argparse.ArgumentParser:
                               ("rank", 8), ("save-every", 100), ("seed", 2026)):
             train.add_argument("--" + flag, type=int, default=default)
         train.add_argument("--alpha", type=float, default=8.)
-        train.add_argument("--lr", type=float, default=1e-4)
-        train.add_argument("--safe-weight", type=float, default=2.)
-        train.add_argument("--ref-weight", type=float, default=.10 if mode == "light" else .05)
+        train.add_argument("--lr", type=float, default=None if mode == "light" else 1e-4)
+        train.add_argument("--safe-weight", type=float, default=None if mode == "light" else 2.)
+        train.add_argument("--ref-weight", type=float, default=None if mode == "light" else .05)
         if mode == "light":
-            train.add_argument("--lift-weight", type=float, default=.25)
+            train.add_argument("--cosine-lr", action=argparse.BooleanOptionalAction)
+            train.add_argument("--objective", choices=LIGHT_OBJECTIVES, default="liqe")
+            train.add_argument("--lift-weight", type=float)
+            train.add_argument("--drop-weight", type=float)
+            train.add_argument("--drop-deadband", type=float)
             train.add_argument("--mock-iqa", action="store_true")
             train.add_argument("--allow-online-iqa", action="store_true")
         else:
             train.add_argument("--loss-type", choices=PREF_LOSSES, default="sc_dpo_win")
             train.add_argument("--beta", type=float)
+            train.add_argument("--exclude-unsafe-pairs", action="store_true")
+            train.add_argument("--no-cosine-lr", dest="cosine_lr", action="store_false")
     gate = sub.add_parser("gate-a-7b")
+    replay = sub.add_parser("replay-ww-7b")
     mine = sub.add_parser("mine-candidates")
     score = sub.add_parser("score-queue-7b")
-    for command in (gate, mine, score):
+    evaluate = sub.add_parser("eval-adapters", help="Compare LoRA outputs with the frozen baseline on held-out splits")
+    evaluate.add_argument("--adapters", nargs="+", required=True, help="Comma- or space-separated [name=]path entries")
+    evaluate.add_argument("--splits", default="dev,confirm")
+    evaluate.add_argument("--pyiqa-models", default="maniqa-pipal,musiq,topiq_nr", help="Optional offline IQA models, empty to disable")
+    evaluate.add_argument("--require-all-iqa", action="store_true")
+    evaluate.add_argument("--no-blind-audit", dest="blind_audit", action="store_false")
+    for command in (gate, replay, mine, score, evaluate):
         command.add_argument("--out", type=Path, required=True)
-    for command in (gate, mine):
+    for command in (gate, mine, evaluate):
         for name in ("manifest", "cache"):
             command.add_argument("--" + name, type=Path, required=True)
         command.add_argument("--device", default="cuda")
         command.add_argument("--crop", type=int, default=256)
         command.add_argument("--limit", type=int, default=20 if command is gate else 0)
         command.add_argument("--seed", type=int, default=2026)
-    for command in (gate, score):
-        command.add_argument("--judge-device", default=None if command is gate else "cuda")
+    for command in (gate, replay, score):
+        command.add_argument("--judge-device", default="cuda" if command is score else None)
         command.add_argument("--mock-7b", action="store_true")
         command.add_argument("--allow-online", action="store_false", dest="offline")
         command.add_argument("--max-new-tokens", type=int, default=1024)
     backends = ("q_insight_cmp", "visualquality_r1", "qwen25_vl_7b", "mock")
-    gate.add_argument("--backend", choices=backends, default=backends[0])
-    gate.add_argument("--model-id")
-    gate.add_argument("--subfolder")
+    for command in (gate, replay):
+        command.add_argument("--backend", choices=backends, default=backends[0])
+        command.add_argument("--model-id")
+        command.add_argument("--subfolder")
+        command.add_argument("--no-ref", dest="use_ref", action="store_false")
+        command.add_argument("--allow-tie", action="store_true")
+        command.add_argument("--roi-zoom", action="store_true")
+    gate.add_argument("--shootout", action="store_true")
+    gate.add_argument("--exclude-scenes")
+    replay.add_argument("--source-dir", type=Path, required=True)
+    replay.add_argument("--device", default="cuda")
+    replay.add_argument("--score-tie-eps", type=float, default=.05)
     mine.add_argument("--adapters", default="")
+    mine.add_argument("--adapter-mixes", default="", help="Comma-separated name=weight:index+weight:index mixes")
     mine.add_argument("--no-prompt-neighbors", dest="include_prompt_neighbors", action="store_false")
     mine.add_argument("--max-prompt-neighbors", type=int, default=2)
     mine.add_argument("--no-tta", dest="include_tta", action="store_false")
+    mine.add_argument("--adapter-hflips", action="store_true")
     mine.add_argument("--dedup-l1", type=float, default=1.0/255)
     mine.add_argument("--max-unsafe-losers", type=int, default=1)
     score.add_argument("--queue", type=Path, required=True)
@@ -134,6 +153,9 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--stage2-backend", choices=backends, default=backends[0])
     score.add_argument("--stage2-model")
     score.add_argument("--stage2-subfolder")
+    score.add_argument("--no-stage2-ref", dest="stage2_use_ref", action="store_false")
+    score.add_argument("--stage2-allow-tie", action="store_true")
+    score.add_argument("--stage2-roi-zoom", action="store_true")
     score.add_argument("--top-k", type=int, default=3)
     score.add_argument("--max-pairs-per-scene", type=int, default=2)
     score.add_argument("--no-unsafe-losers", dest="include_unsafe_losers", action="store_false")
@@ -141,11 +163,62 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _extract_scene_id(entry: object, path: Path) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict) and isinstance(entry.get("scene_id"), str):
+        return entry["scene_id"].strip()
+    raise ValueError(f"Invalid scene entry in {path}: {entry!r}")
+
+
+def _parse_exclude_scenes(spec: str | None) -> tuple[str, ...]:
+    spec = (spec or "").strip()
+    if not spec:
+        return ()
+    path = Path(spec)
+    suffix = path.suffix.lower()
+    try:
+        is_file = path.is_file()
+    except OSError:
+        is_file = False
+    if not is_file:
+        if suffix in (".json", ".jsonl", ".txt", ".csv"):
+            raise FileNotFoundError(spec)
+        return tuple(dict.fromkeys(s.strip() for s in spec.split(",") if s.strip()))
+
+    text = path.read_text(encoding="utf-8-sig").strip()
+    if suffix == ".json":
+        data = json.loads(text)
+        if isinstance(data, dict):
+            if "scene_ids" in data:
+                rows = data["scene_ids"]
+            elif "scenes" in data:
+                rows = data["scenes"]
+            elif "scene_id" in data:
+                rows = [data]
+            else:
+                raise ValueError(f"No scene_ids list in {path}")
+        else:
+            rows = data
+        if not isinstance(rows, list):
+            raise ValueError(f"Expected list of scenes in {path}")
+        ids = [_extract_scene_id(r, path) for r in rows]
+    elif suffix == ".jsonl":
+        ids = [_extract_scene_id(json.loads(line), path) for line in text.splitlines() if line.strip()]
+    else:
+        ids = [tok.strip() for line in text.splitlines() for tok in line.split(",") if tok.strip()]
+
+    result = tuple(dict.fromkeys(s for s in ids if s))
+    if not result:
+        raise ValueError(f"No scene_ids found in {path}")
+    return result
+
+
 def _validate_numbers(parser, args):
     import math
 
     train = args.cmd.startswith("train-lora-")
-    if args.cmd in ("gate-a-7b", "mine-candidates", "score-queue-7b"):
+    if args.cmd in ("gate-a-7b", "replay-ww-7b", "mine-candidates", "score-queue-7b", "eval-adapters"):
         for key, value in vars(args).items():
             if type(value) in (float, int):
                 positive = key in ("top_k", "max_pairs_per_scene", "max_new_tokens") or (
@@ -153,43 +226,53 @@ def _validate_numbers(parser, args):
                 )
                 if not math.isfinite(value) or value < 0 or (positive and value == 0):
                     parser.error("invalid --" + key.replace("_", "-"))
-        return
-    if train:
-        positive = ("steps", "rank", "alpha", "lr", "batch_size", "save_every", "beta")
-        nonnegative = ("crop", "seed", "safe_weight", "ref_weight", "lift_weight")
     else:
-        positive = ("steps", "limit", "candidates", "sigma_scenes", "per_task")
-        nonnegative = ("audit_scenes", "crop", "seed", "n_sobol", "n_structured", "board_scenes")
-    for key in positive + nonnegative:
-        value = getattr(args, key, None)
-        if value is None:
-            continue
-        if (train and not math.isfinite(value)) or value < 0 or (key in positive and value == 0):
-            rule = "positive" if key in positive else "nonnegative"
-            prefix = "finite and " if train else ""
-            parser.error(f"--{key.replace('_', '-')} must be {prefix}{rule}")
-    if not 0 <= getattr(args, "confirm_ratio", 0) < 1:
-        parser.error("--confirm-ratio must be in [0, 1)")
+        if train:
+            positive = ("steps", "rank", "alpha", "lr", "batch_size", "save_every", "beta")
+            nonnegative = ("crop", "seed", "safe_weight", "ref_weight", "lift_weight", "drop_weight", "drop_deadband")
+        else:
+            positive = ("steps", "limit", "candidates", "sigma_scenes", "per_task")
+            nonnegative = ("audit_scenes", "crop", "seed", "n_sobol", "n_structured", "board_scenes")
+        for key in positive + nonnegative:
+            value = getattr(args, key, None)
+            if value is None:
+                continue
+            if (train and not math.isfinite(value)) or value < 0 or (key in positive and value == 0):
+                rule = "positive" if key in positive else "nonnegative"
+                prefix = "finite and " if train else ""
+                parser.error(f"--{key.replace('_', '-')} must be {prefix}{rule}")
+        if not 0 <= getattr(args, "confirm_ratio", 0) < 1:
+            parser.error("--confirm-ratio must be in [0, 1)")
+    crop = getattr(args, "crop", None)
+    if crop is not None and 0 < crop < 16:
+        parser.error("--crop must be 0 or >= 16")
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     _validate_numbers(parser, args)
-    if args.cmd in ("gate-a-7b", "mine-candidates", "score-queue-7b"):
-        from .judge_7b import run_gate_a_7b, score_candidate_queue_7b
+    if args.cmd in ("gate-a-7b", "replay-ww-7b", "mine-candidates", "score-queue-7b", "eval-adapters"):
+        from .judge_7b import replay_winner_duels_7b, run_gate_a_7b, score_candidate_queue_7b
         from .mine_pairs import mine_candidates
 
         options = vars(args).copy()
         cmd = options.pop("cmd")
         if cmd == "score-queue-7b":
             result = score_candidate_queue_7b(options.pop("queue"), options.pop("out"), **options)
+        elif cmd == "replay-ww-7b":
+            result = replay_winner_duels_7b(options.pop("source_dir"), options.pop("out"), **options)
         else:
             options["crop_size"] = options.pop("crop")
             if cmd == "mine-candidates":
                 options["adapters"] = [Path(s.strip()) for s in args.adapters.split(",") if s.strip()]
                 result = mine_candidates(**options)
+            elif cmd == "eval-adapters":
+                from .eval_adapters import eval_adapters
+
+                result = eval_adapters(**options)
             else:
+                options["exclude_scenes"] = _parse_exclude_scenes(options.pop("exclude_scenes", None))
                 result = run_gate_a_7b(**options)
         print(json.dumps(result, indent=2))
         return

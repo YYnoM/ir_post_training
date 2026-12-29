@@ -1,13 +1,3 @@
-"""Safety constraints, directional attribute probes, smooth R_target, and evaluation metrics.
-
-Implements every Codex Round-2 mathematical requirement:
-  - Per-RGB-channel added clipping strictly relative to frozen y0 (no dual-ref loophole).
-  - Multi-scale SSIM structure-only barrier (exact positive-affine invariance).
-  - Smooth C^inf 1-Lipschitz R_target via stable log_cosh with exact peak at Delta == u.
-  - Explicit sRGB -> linear RGB -> XYZ D65 -> CIE Lab (a*, b*)/100 conversion.
-  - Genuine cross-control monotonicity violation and tie-aware Kendall's tau-b.
-"""
-
 from __future__ import annotations
 
 import math
@@ -20,18 +10,16 @@ from .pixels import _gaussian_blur, _hh1_mad, rgb_to_luma
 
 AXIS_NAMES: Tuple[str, str, str] = ("clean", "exp", "atm")
 DEFAULT_SCALES: Dict[str, float] = {
-    "clean": math.log(2.0),  # halving HH_1 MAD grain floor == +1.0
-    "exp": 0.10,             # +0.10 Rec.709 luminance shift == +1.0
-    "atm": 0.03,             # floor scale in Lab/100 units (3 DeltaE_ab)
+    "clean": math.log(2.0),
+    "exp": 0.10,
+    "atm": 0.03,
 }
 
 
 def srgb_to_lab_ab(rgb: torch.Tensor) -> torch.Tensor:
-    """Convert sRGB [0, 1] (B, 3, H, W) to normalized CIE Lab (a*, b*) / 100."""
     x = rgb.float().clamp(0.0, 1.0)
     lin = torch.where(x <= 0.04045, x / 12.92, torch.pow(((x + 0.055) / 1.055).clamp_min(1e-7), 2.4))
     r, g, b = lin[:, 0], lin[:, 1], lin[:, 2]
-    # sRGB D65 -> XYZ normalized by reference white (0.95047, 1.00000, 1.08883)
     X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
     Y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
     Z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
@@ -45,7 +33,7 @@ def srgb_to_lab_ab(rgb: torch.Tensor) -> torch.Tensor:
     fx, fy, fz = f(X), f(Y), f(Z)
     a_star = 500.0 * (fx - fy) / 100.0
     b_star = 200.0 * (fy - fz) / 100.0
-    return torch.stack([a_star, b_star], dim=1)  # (B, 2, H, W)
+    return torch.stack([a_star, b_star], dim=1)
 
 
 def added_clipping_penalty(
@@ -55,11 +43,6 @@ def added_clipping_penalty(
     lo_thresh: float = 0.04,
     margin: float = 0.005,
 ) -> Dict[str, torch.Tensor]:
-    """Per-RGB-channel added highlight/shadow clipping strictly relative to frozen y0.
-
-    Closes the dual-reference loophole where max(h(x), h(y0)) would allow reintroducing
-    clipping already repaired by the frozen backbone, and catches single-channel saturation.
-    """
     yc = y.float().clamp(0.0, 1.0)
     y0c = y0.float().clamp(0.0, 1.0)
     h_hi_y = ((yc - hi_thresh) / (1.0 - hi_thresh)).clamp(0.0, 1.0)
@@ -67,7 +50,6 @@ def added_clipping_penalty(
     h_lo_y = ((lo_thresh - yc) / lo_thresh).clamp(0.0, 1.0)
     h_lo_0 = ((lo_thresh - y0c) / lo_thresh).clamp(0.0, 1.0)
 
-    # Mean across channels and pixels (B,)
     delta_hi = F.relu(h_hi_y - h_hi_0).mean(dim=(1, 2, 3))
     delta_lo = F.relu(h_lo_y - h_lo_0).mean(dim=(1, 2, 3))
     c_clip = F.relu(delta_hi - margin) + F.relu(delta_lo - margin)
@@ -80,10 +62,6 @@ def ssim_structure_ms(
     weights: Tuple[float, float, float] = (0.2, 0.4, 0.4),
     c3: float = 4.5e-4,
 ) -> torch.Tensor:
-    """Multi-scale SSIM structure-only correlation s_MS(y, y0) on Rec.709 luminance.
-
-    Mathematically equal to 1.0 under exact positive-affine local luminance shifts Y' = aY + b.
-    """
     l1 = rgb_to_luma(y.float().clamp(0.0, 1.0))
     l2 = rgb_to_luma(y0.float().clamp(0.0, 1.0))
 
@@ -115,7 +93,6 @@ def safety_penalty(
     tau_struct: float = 0.90,
     struct_weight: float = 5.0,
 ) -> Dict[str, torch.Tensor]:
-    """Minimal 2-term safety penalty C(y; y0) = C_clip + struct_weight * ReLU(tau_struct - s_MS)."""
     clip_d = added_clipping_penalty(y, y0)
     s_ms = ssim_structure_ms(y, y0)
     c_struct = F.relu(tau_struct - s_ms)
@@ -131,26 +108,15 @@ def safety_penalty(
 
 
 def directional_stats(y: torch.Tensor, x: torch.Tensor) -> Dict[str, torch.Tensor]:
-    """Compute interpretable directional probes (phi_clean, phi_exp, phi_atm) + diagnostics.
-
-    Notes:
-      - phi_clean: -log(median(|HH_1(Y)|)/0.6745 + 1e-3). Task-dependent; Gate A audits
-        agreement separately per degradation before weighting in training.
-      - phi_exp: global mean Rec.709 luminance Y; dark-zone luminance y_dark logged separately.
-      - phi_atm: clamped projection of mean normalized Lab (a*, b*)/100 along input cast direction
-        d_x = mu_ab(x) / max(||mu_ab(x)||, 1e-6). Zero-guarded when input has zero cast.
-    """
     yc = y.float().clamp(0.0, 1.0)
     xc = x.float().clamp(0.0, 1.0)
 
     Y_y = rgb_to_luma(yc)
     Y_x = rgb_to_luma(xc)
 
-    # 1. Haar diagonal subband HH_1 MAD noise-floor proxy
     sigma_hf = _hh1_mad(Y_y[:, 0])
     phi_clean = -torch.log(sigma_hf + 1e-3)
 
-    # 2. Global luminance + input-fixed bottom-25% dark-zone luminance diagnostic
     phi_exp = Y_y.mean(dim=(1, 2, 3))
     B = Y_x.shape[0]
     y_x_flat = Y_x.reshape(B, -1)
@@ -159,9 +125,8 @@ def directional_stats(y: torch.Tensor, x: torch.Tensor) -> Dict[str, torch.Tenso
     dark_mask = (y_x_flat <= q25).float()
     y_dark = (y_y_flat * dark_mask).sum(dim=1) / dark_mask.sum(dim=1).clamp_min(1.0)
 
-    # 3. Clamped normalized Lab cast projection
-    mu_ab_x = srgb_to_lab_ab(xc).mean(dim=(2, 3))  # (B, 2)
-    mu_ab_y = srgb_to_lab_ab(yc).mean(dim=(2, 3))  # (B, 2)
+    mu_ab_x = srgb_to_lab_ab(xc).mean(dim=(2, 3))
+    mu_ab_y = srgb_to_lab_ab(yc).mean(dim=(2, 3))
     m_x = torch.sqrt((mu_ab_x * mu_ab_x).sum(dim=-1) + 1e-12)
     has_cast = m_x > 1e-5
     d_x = torch.where(has_cast.unsqueeze(-1), mu_ab_x / m_x.unsqueeze(-1).clamp_min(1e-6), torch.zeros_like(mu_ab_x))
@@ -182,7 +147,6 @@ def directional_stats(y: torch.Tensor, x: torch.Tensor) -> Dict[str, torch.Tenso
 
 
 def normalized_deltas(y: torch.Tensor, x: torch.Tensor, y0: torch.Tensor) -> Dict[str, torch.Tensor]:
-    """Standardized signed attribute shifts Delta_d = (phi_d(y) - phi_d(y0)) / s_d."""
     st_y = directional_stats(y, x)
     st_0 = directional_stats(y0, x)
     return {
@@ -195,19 +159,11 @@ def normalized_deltas(y: torch.Tensor, x: torch.Tensor, y0: torch.Tensor) -> Dic
 
 
 def log_cosh_stable(t: torch.Tensor) -> torch.Tensor:
-    """Numerically stable log(cosh(t)) = |t| + log1p(exp(-2|t|)) - log(2)."""
     at = t.abs()
     return at + torch.log1p(torch.exp(-2.0 * at)) - math.log(2.0)
 
 
 def r_act_smooth(delta: torch.Tensor, u_d: torch.Tensor, b: float = 0.35) -> torch.Tensor:
-    """Smooth C^inf 1-Lipschitz target alignment reward (unique global max at delta == u_d).
-
-    Properties:
-      - r_act_smooth(0, u_d) == 0
-      - d/d(delta) r_act_smooth == -tanh((delta - u_d) / b) in [-1, +1]
-      - argmax_delta r_act_smooth == u_d for EVERY u_d in [-1, +1] (no overshoot bug!)
-    """
     return b * (log_cosh_stable(u_d / b) - log_cosh_stable((delta - u_d) / b))
 
 
@@ -222,14 +178,13 @@ def r_target_reward(
     axis_weights: Tuple[float, float, float] = (1.0, 1.0, 1.0),
     *, precomputed: Dict[str, torch.Tensor] | None = None,
 ) -> Dict[str, torch.Tensor]:
-    """Smooth target-alignment reward R_target(y; x, y0, u). Safely returns 0 at u == 0."""
     B = y.shape[0]
     if u.ndim == 1:
         u = u.unsqueeze(0).expand(B, -1)
     u_f = u.float()
 
     d = normalized_deltas(y, x, y0) if precomputed is None else precomputed
-    deltas = torch.stack([d["clean"], d["exp"], d["atm"]], dim=-1)  # (B, 3)
+    deltas = torch.stack([d["clean"], d["exp"], d["atm"]], dim=-1)
     w_dyn = torch.stack(
         [
             torch.full((B,), axis_weights[0], device=y.device, dtype=torch.float32),
@@ -239,8 +194,8 @@ def r_target_reward(
         dim=-1,
     )
 
-    active = u_f.abs() > 1e-6  # (B, 3)
-    n_act = active.float().sum(dim=-1)  # (B,)
+    active = u_f.abs() > 1e-6
+    n_act = active.float().sum(dim=-1)
 
     act_vals = w_dyn * r_act_smooth(deltas, u_f, b=b)
     act_sum = (act_vals * active.float()).sum(dim=-1)
@@ -256,7 +211,6 @@ def r_target_reward(
 
 
 def psnr_batch(y: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """Per-image PSNR capped at 100 dB."""
     mse = (y.float().clamp(0.0, 1.0) - ref.float().clamp(0.0, 1.0)).square().mean(dim=(1, 2, 3))
     return -10.0 * torch.log10(mse.clamp_min(1e-10))
 
@@ -277,7 +231,6 @@ def ssim_batch(y: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
 
 
 def kendall_tau_b(x_vals: Sequence[float], y_vals: Sequence[float], tie_eps: float = 1e-4) -> Dict[str, object]:
-    """Compute tie-aware Kendall's tau-b plus explicit undefined/constant flag and reversal rate."""
     n = len(x_vals)
     if n != len(y_vals) or n < 2:
         raise ValueError("Need matching sequences of length >= 2")
@@ -306,7 +259,6 @@ def kendall_tau_b(x_vals: Sequence[float], y_vals: Sequence[float], tie_eps: flo
             else:
                 discordant += 1
 
-    # Adjacent monotonicity violations for sorted x_vals
     order = sorted(range(n), key=lambda k: x_vals[k])
     for a, b in zip(order[:-1], order[1:]):
         if x_vals[b] - x_vals[a] > tie_eps:
@@ -365,7 +317,6 @@ def _local_softmin_from_maps(s, w, window=32, stride=16, tau_softmin=0.03, eps=1
     wh, ww = min(window, h), min(window, b)
     sh, sw = max(1, min(stride, wh)), max(1, min(stride, ww))
 
-    # Pool complete windows, then append the last aligned row and column.
     def pool(t):
         out = F.avg_pool2d(t, (wh, ww), (sh, sw), divisor_override=1)
         if (b - ww) % sw:
@@ -419,7 +370,6 @@ def _multiscale(y, y0, weights, c3, eps, *, safety):
     if not weights or any(w < 0 for w in weights):
         raise ValueError("weights must be non-empty and non-negative")
     l1, l2 = _luma_v2(y), _luma_v2(y0)
-    # Single pass across scales: reuse scale-0 maps for local softmin and scale-1 luma for halo.
     a, b = l1, l2
     total = 0.0
     w_sum = 0.0
@@ -448,9 +398,10 @@ def _multiscale(y, y0, weights, c3, eps, *, safety):
 def safety_penalty_v2(
     y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
     struct_weight=5.0, loc_weight=3.0, halo_weight=2.0, weights=(0.5, 0.3, 0.2), c3=1e-4, eps=1e-6,
+    lo_thresh=0.015,
 ):
     ms, loc, halo = _multiscale(y, y0, weights, c3, eps, safety=True)
-    d = added_clipping_penalty_v2(y, y0, y_raw=y_raw)
+    d = added_clipping_penalty_v2(y, y0, lo_thresh=lo_thresh, y_raw=y_raw)
     ls = loc["s_loc_act"]
     d.update(halo)
     d.update(
@@ -487,7 +438,6 @@ def checkerboard_penalty_v21(y, y0, window=32, stride=16, tau_p2=0.003, tau_p4=0
             energy = r.sum((1, 2, 3))[:, None] * 0
         else:
             phases = F.pixel_unshuffle(r[:, :, : rows * p, : cols * p], p)
-            # Append a final flush window on either axis when stride misses the border.
             for axis, size in ((2, rows), (3, cols)):
                 width = max(1, min(window // p, size))
                 step = max(1, min(stride // p, width))
@@ -511,16 +461,60 @@ def checkerboard_penalty_v21(y, y0, window=32, stride=16, tau_p2=0.003, tau_p4=0
     return result
 
 
+def _band_floor(sorted_luma, q_lo, q_hi):
+    n = sorted_luma.size(1)
+    lo = int(q_lo * n)
+    hi = max(lo + 1, int(q_hi * n))
+    return sorted_luma[:, lo:hi].mean(1)
+
+
+def _photometric_penalty(y, y0, tau_bleach=0.010, tau_graywash=0.040):
+    rgb, rgb0 = y.float().clamp(0, 1), y0.float().clamp(0, 1)
+    # RMS retains the contribution of colorful regions when WB neutralizes a global cast.
+    chroma = (rgb.amax(1) - rgb.amin(1)).square().mean((1, 2)).clamp_min(1e-12).sqrt()
+    chroma0 = (rgb0.amax(1) - rgb0.amin(1)).square().mean((1, 2)).clamp_min(1e-12).sqrt()
+    luma_img = rgb_to_luma(rgb)
+    luma0_img = rgb_to_luma(rgb0)
+    sl = luma_img.flatten(1).sort(dim=1).values
+    sl0 = luma0_img.flatten(1).sort(dim=1).values
+    gw_lo = F.relu(_band_floor(sl, 0.04, 0.06) - (_band_floor(sl0, 0.04, 0.06) + 0.18).clamp_min(0.20))
+    gw_mid = F.relu(_band_floor(sl, 0.15, 0.20) - (_band_floor(sl0, 0.15, 0.20) + 0.18).clamp_min(0.20))
+    # Spatial 16x16 tile check defeats wide/4-sided padding while staying identically 0 on gamma<=0.65 (max lift 0.1566<0.18).
+    if luma_img.shape[-2] >= 16 and luma_img.shape[-1] >= 16:
+        ty = F.avg_pool2d(luma_img, 16, stride=16).flatten(1)
+        t0 = F.avg_pool2d(luma0_img, 16, stride=16).flatten(1)
+        tgw = F.relu(ty - (t0 + 0.18).clamp_min(0.20))
+        k = max(1, math.ceil(0.05 * tgw.size(1)))
+        gw_tile = tgw.topk(k, dim=1).values.mean(1)
+    else:
+        gw_tile = gw_lo
+    # Avoid unstable ratios on nearly neutral scenes. Allow chroma loss from a darker tone curve.
+    bleach = (chroma0 >= 0.04) * F.relu(0.45 * chroma0 - chroma)
+    # A gamma of 0.65 alone can lift midtones by nearly 0.16 without raising black.
+    graywash = torch.maximum(torch.maximum(gw_lo, gw_mid), gw_tile)
+    fail_bleach = bleach > tau_bleach
+    fail_graywash = graywash > tau_graywash
+    return dict(
+        c_bleach=bleach, fail_bleach=fail_bleach,
+        c_graywash=graywash, fail_graywash=fail_graywash,
+        c_photo=bleach + graywash, fail_photo=fail_bleach | fail_graywash,
+    )
+
+
 def safety_penalty_v21(
     y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
     tau_checker=0.003, checker_weight=20.0, **v2_kwargs,
 ):
+    # In already dark regions count a loss of >90% of the signal or a fall below
+    # one 8-bit level. A fixed 0.015 band counts a smooth shadow gamma as clipping.
+    shadow_floor = (0.1 * y0.float()).clamp(1 / 255, 0.015)
     result = safety_penalty_v2(
         y, y0, y_raw=y_raw, tau_clip=tau_clip, tau_struct=tau_struct,
-        tau_loc=tau_loc, tau_halo=tau_halo, **v2_kwargs,
+        tau_loc=tau_loc, tau_halo=tau_halo, lo_thresh=shadow_floor, **v2_kwargs,
     )
     result.update(checkerboard_penalty_v21(y, y0))
+    result.update(_photometric_penalty(y, y0))
     result["fail_checker"] = result["c_checker"] > tau_checker
-    result["c_total_v21"] = result["c_total"] + checker_weight * result["c_checker"]
-    result["is_safe_v21"] = result["is_safe"] & ~result["fail_checker"]
+    result["c_total_v21"] = result["c_total"] + checker_weight * result["c_checker"] + result["c_photo"]
+    result["is_safe_v21"] = result["is_safe"] & ~result["fail_checker"] & ~result["fail_photo"]
     return result

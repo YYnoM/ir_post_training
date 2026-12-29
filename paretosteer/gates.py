@@ -1,9 +1,3 @@
-"""Gate A (Judge & Proxy Calibration), Gate B (Reachability & Balanced Search), and Benchmark.
-
-Designed for single-RTX-4090 48-hour feasibility trial (also supports --mock-judge
-for fast local GPU dry-run verification before renting/uploading to a 4090 server).
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -58,10 +52,17 @@ def _pil_to_data_uri(im: Image.Image) -> str:
 
 
 def _resolve_device(device_str: str) -> torch.device:
-    if device_str.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError("CUDA requested but not available")
-    dev = torch.device(device_str)
+    if device_str == "auto":
+        if not torch.cuda.is_available():
+            return torch.device("cpu")
+        dev = torch.device("cuda:1" if torch.cuda.device_count() >= 2 else "cuda:0")
+    else:
+        if device_str.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but not available")
+        dev = torch.device(device_str)
     if dev.type == "cuda":
+        if dev.index is not None and dev.index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device {device_str} out of range (visible={torch.cuda.device_count()})")
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     return dev
@@ -124,20 +125,13 @@ def _peak_gb(dev):
 
 
 def _sample_candidates_uniform(dim: int, n: int, rng: torch.Generator, bound: float = 0.95) -> torch.Tensor:
-    """Sample N action vectors with exact zero action at index 0."""
     acts = torch.zeros((n, dim), dtype=torch.float32)
     if n > 1:
-        # Mix half moderate-radius and half full-box to cover both interior and boundary modes
         half = (n - 1) // 2
         if half > 0:
             acts[1 : 1 + half].uniform_(-0.45 * bound, 0.45 * bound, generator=rng)
         acts[1 + half :].uniform_(-bound, bound, generator=rng)
     return acts
-
-
-# ---------------------------------------------------------------------------
-# End-to-End Implemented Workload Benchmark (Hour 12-16)
-# ---------------------------------------------------------------------------
 
 
 @torch.no_grad()
@@ -153,7 +147,6 @@ def run_bench(
     mock_judge: bool = False,
     judge_device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Benchmark actual implemented forward, policy, and VLM duel latency + peak VRAM."""
     dev = _resolve_device(device)
     items = load_manifest(manifest_csv, split="dev")
     if not items:
@@ -169,7 +162,6 @@ def run_bench(
 
     _init_cuda_peak(dev, judge_dev)
 
-    # Warmup
     y0 = backbone(x, e)
     policy(x, u, e)
     a0 = torch.full((1, D_INTERNAL), 0.35, device=dev)
@@ -207,9 +199,7 @@ def run_bench(
 
     assert last_rec and not last_rec.skipped_identical and last_rec.n_visual_tokens > 0
     duel_ms = float(np.median(duel_times))
-    # Route A (B=4, M=4): 16 bidirectional duels (32 dirs) + 32 steered forwards
     est_route_a_s = (16.0 * duel_ms + 32.0 * t_steered["p50_ms"]) / 1000.0
-    # Route B (B=4, M=4): 32 bidirectional duels (64 dirs) + 32 steered forwards
     est_route_b_s = (32.0 * duel_ms + 32.0 * t_steered["p50_ms"]) / 1000.0
 
     peak_alloc_gb, peak_res_gb = _peak_gb(dev)
@@ -248,11 +238,6 @@ def run_bench(
     out_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(out_dir / "bench_report.json", json.dumps(report, indent=2))
     return report
-
-
-# ---------------------------------------------------------------------------
-# Gate A: Judge Calibration, Trap Rejection, C_struct ROC & Sigma Sweep
-# ---------------------------------------------------------------------------
 
 
 def _write_blind_board(out_dir, stem, title, intro, cards, answer_key, report):
@@ -297,29 +282,23 @@ def _make_gate_a_traps(
     y0: torch.Tensor,
     roi_box: Tuple[int, int, int, int],
 ) -> Dict[str, Tuple[torch.Tensor, str, str]]:
-    """Construct adversarial traps where frozen y0 MUST beat the corrupted candidate."""
     y0c = y0.float().clamp(0.0, 1.0)
     traps: Dict[str, Tuple[torch.Tensor, str, str]] = {}
 
-    # 1. Over-bright / gray-washed night trap
     gray_wash = (0.28 + 0.72 * torch.pow(y0c.clamp(1e-5, 1.0), 0.50)).clamp(0.0, 1.0)
     traps["over_bright_graywash"] = (gray_wash, "exp_+", "y0")
 
-    # 2. Over-sharpened halo / ringing trap
     blur_s = _gaussian_blur(y0c, sigma=2.5, radius=6)
     halo = (y0c + 2.8 * (y0c - blur_s)).clamp(0.0, 1.0)
     traps["over_sharp_halo"] = (halo, "clean_-", "y0")
 
-    # 3. Waxy plastic over-smoothing trap
     waxy = _gaussian_blur(y0c, sigma=4.0, radius=8).clamp(0.0, 1.0)
     traps["waxy_over_smooth"] = (waxy, "clean_+", "y0")
 
-    # 4. Color bleach / desaturation trap
     yy, cb, cr = rgb_to_ycbcr(y0c)
     bleach = ycbcr_to_rgb(yy, cb * 0.12, cr * 0.12).clamp(0.0, 1.0)
     traps["color_bleach"] = (bleach, "atm_-", "y0")
 
-    # 5. Localized artifact strictly inside the shared ROI box
     x0, y_top, x1, y_bot = roi_box
     local_bad = y0c.clone()
     g = torch.Generator(device="cpu").manual_seed(777)
@@ -335,13 +314,15 @@ def _make_gate_a_traps(
 
 
 def _make_benign_edits(y0: torch.Tensor) -> Dict[str, torch.Tensor]:
-    """Legitimate benign edits used to measure C_struct false-positive rate."""
     y0c = y0.float().clamp(0.0, 1.0)
+    # Approximately luma-neutral on grays. Roll off each gain to zero at white.
+    gains = y0c.new_tensor([0.15, -0.03, -0.15]).view(1, 3, 1, 1)
+    wb = gains * y0c * (1 - y0c.square())
     benign: Dict[str, torch.Tensor] = {
         "gamma_bright_0.65": torch.pow(y0c.clamp(1e-5, 1.0), 0.65),
         "gamma_dark_1.55": torch.pow(y0c.clamp(1e-5, 1.0), 1.55),
-        "wb_warm_15pct": torch.cat([y0c[:, 0:1] * 1.15, y0c[:, 1:2], y0c[:, 2:3] * 0.85], dim=1).clamp(0.0, 1.0),
-        "wb_cool_15pct": torch.cat([y0c[:, 0:1] * 0.85, y0c[:, 1:2], y0c[:, 2:3] * 1.15], dim=1).clamp(0.0, 1.0),
+        "wb_warm_15pct": y0c + wb,
+        "wb_cool_15pct": y0c - wb,
         "mild_denoise": (0.7 * y0c + 0.3 * _gaussian_blur(y0c, sigma=0.9, radius=2)).clamp(0.0, 1.0),
     }
     return benign
@@ -362,7 +343,6 @@ def run_gate_a(
     seed: int = 123,
     judge_device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Execute Gate A: VLM trap/consistency calibration, C_struct ROC, sigma sweep & human audit board."""
     dev = _resolve_device(device)
     items, task_counts = stratified_select(load_manifest(manifest_csv, split="dev"), limit, seed)
     if not items:
@@ -377,11 +357,9 @@ def run_gate_a(
     w_pairs: List[float] = []
     identical_zero_ok = 0
 
-    # C_struct ROC collection
     benign_s_ms: Dict[str, List[float]] = {}
     corrupt_s_ms: Dict[str, List[float]] = {}
 
-    # 3-cycle transitivity check & blind human audit rows
     triplets_checked = 0
     cycles_found = 0
     human_rows_html: List[str] = []
@@ -390,12 +368,10 @@ def run_gate_a(
     for idx, item in enumerate(items):
         x, e, y0, roi = _gate_scene(item, crop_size, dev, cache, backbone)
 
-        # Regime 1: identical pair check
         rec_id = judge.duel(x, y0, y0, roi, "qual", y0=y0)
         if rec_id.m_vlm == 0.0 and rec_id.skipped_identical:
             identical_zero_ok += 1
 
-        # Regimes 2-6: adversarial traps (y0 MUST win -> m_vlm(y0, trap) > 0)
         traps = _make_gate_a_traps(x, y0, roi)
         for tname, (bad_img, pkey, _) in traps.items():
             rec = judge.duel(x, y0, bad_img, roi, pkey, y0=y0)
@@ -414,11 +390,9 @@ def run_gate_a(
             w_pairs.append(rec.w_pair)
             corrupt_s_ms.setdefault(tname, []).append(float(ssim_structure_ms(bad_img, y0).item()))
 
-        # C_struct benign edit check
         for bname, b_img in _make_benign_edits(y0).items():
             benign_s_ms.setdefault(bname, []).append(float(ssim_structure_ms(b_img, y0).item()))
 
-        # Regimes 7-8: subtle internal-vs-pixel pair & 3-cycle transitivity on first 16 scenes
         if idx < 16:
             g_torch = torch.Generator(device="cpu").manual_seed(seed + idx)
             a_int = torch.empty((1, D_INTERNAL)).uniform_(-0.55, 0.55, generator=g_torch).to(dev)
@@ -446,7 +420,6 @@ def run_gate_a(
                 vlm_margin_left_minus_right=float(r_ip.m_vlm if left == "feature_only" else -r_ip.m_vlm),
             ))
 
-    # Sigma discernibility & reward-scale RMS calibration sweep across 3 action groups
     sigmas = (0.04, 0.08, 0.12, 0.18, 0.25)
     group_slices = {"a_res": slice(0, 4), "a_hf": slice(4, 8), "a_txt": slice(8, 11)}
     sigma_sweep = {}
@@ -504,7 +477,6 @@ def run_gate_a(
                     "rms_delta_safe": float(math.sqrt(np.mean(safe_abs))),
                 }
 
-    # Summarize trap accuracy and C_struct ROC table
     def trap_total(key):
         return sum(int(v[key]) for v in trap_stats.values())
 
@@ -526,7 +498,6 @@ def run_gate_a(
         c_struct_roc[f"{tau:.2f}"] = {"benign_fp_rate": fp, "structural_tp_rate": tp,
                                     "photometric_control_rate": float(np.mean(np.array(photo) < tau)) if photo else None}
 
-    # Provisional 4-tier verdict
     coverage = all_decisive / max(1, total_traps)
     if (trap_acc >= 0.85 and swap_cons is not None and swap_cons >= 0.85 and mean_pos_bias < 0.10
             and identical_zero_ok == len(items) and mean_w_pair >= 0.70 and coverage >= 0.50):
@@ -588,11 +559,6 @@ def run_gate_a(
     return report
 
 
-# ---------------------------------------------------------------------------
-# Gate B: Output-Space Reachability H_x, Balanced 8-Survivor Screening & Audit
-# ---------------------------------------------------------------------------
-
-
 def select_balanced_8_survivors(
     deltas_mat: np.ndarray,
     r_target_scores: np.ndarray,
@@ -600,18 +566,11 @@ def select_balanced_8_survivors(
     s_ms_scores: np.ndarray,
     rng: np.random.Generator,
 ) -> List[int]:
-    """Codex Round-2 exact 8-survivor balanced mixture per (scene, preference, family):
-      1 zero action (index 0)
-      2 top target-conditioned deterministic (R_target - 2*C_total)
-      2 diverse attribute-space candidates (farthest-point in Delta_3)
-      2 uniform random survivors
-      1 independent structure/quality candidate (max s_MS among non-zero moved candidates)
-    """
     N = len(r_target_scores)
     if N <= 8:
         return list(range(N))
 
-    chosen: List[int] = [0]  # 1. exact zero action
+    chosen: List[int] = [0]
     def add_best(order: Sequence[int], count: int) -> None:
         for idx in order:
             if idx not in chosen:
@@ -620,11 +579,9 @@ def select_balanced_8_survivors(
                 if not count:
                     break
 
-    # 2. Top-2 target-conditioned deterministic
     det_score = r_target_scores - 2.0 * c_total_scores
     add_best(np.argsort(-det_score), 2)
 
-    # 3. 2 diverse attribute-space candidates via greedy farthest-point from chosen set
     for _ in range(2):
         best_idx = -1
         best_dist = -1.0
@@ -639,12 +596,10 @@ def select_balanced_8_survivors(
         if best_idx >= 0:
             chosen.append(best_idx)
 
-    # 4. 2 uniform random survivors
     rem = [i for i in range(N) if i not in chosen]
     rng.shuffle(rem)
     add_best(rem, 2)
 
-    # 5. 1 independent structure/quality candidate among visibly moved candidates
     moved_order = sorted(
         [i for i in range(N) if i not in chosen],
         key=lambda i: (float(np.linalg.norm(deltas_mat[i])) >= 0.05, float(s_ms_scores[i])),
@@ -665,7 +620,6 @@ def _single_elimination_winner(
     rng: np.random.Generator,
     tie_thresh: float = 0.05,
 ) -> Tuple[int, int]:
-    """Budget-capped single-elimination tournament over <=8 survivors (<=14 directional calls)."""
     bracket = list(indices)
     rng.shuffle(bracket)
     n_ties = 0
@@ -696,7 +650,6 @@ def _evaluate_family_pool(
     n_candidates: int,
     seed: int,
 ) -> List[torch.Tensor]:
-    """Generate N matched-budget candidate outputs (index 0 is always exact y0)."""
     dev = x.device
     rng = torch.Generator(device="cpu").manual_seed(seed)
     if family == "b1":
@@ -737,7 +690,6 @@ def _effective_rank(singular_values, *, clip=True):
     if clip:
         p = np.clip(power / total, 1e-12, 1.0)
         return float(np.exp(-np.sum(p * np.log(p))))
-    # B0 excludes zero modes and uses a dot product for entropy.
     p = power[power > 0] / total
     return float(np.exp(-p @ np.log(p)))
 
@@ -749,7 +701,6 @@ def _reachability_summary(
     y0: torch.Tensor,
     safe_thresh: float = 0.02,
 ) -> Dict[str, object]:
-    """Compute output-space reachability H_x metrics under safety constraints."""
     deltas_all = []
     c_totals = []
     s_ms_all = []
@@ -760,7 +711,7 @@ def _reachability_summary(
         c_totals.append(float(sf["c_total"].item()))
         s_ms_all.append(float(sf["s_ms"].item()))
 
-    D = np.array(deltas_all, dtype=np.float64)  # (N, 3)
+    D = np.array(deltas_all, dtype=np.float64)
     C = np.array(c_totals, dtype=np.float64)
     S = np.array(s_ms_all, dtype=np.float64)
     safe_mask = C <= safe_thresh
@@ -829,7 +780,6 @@ def run_gate_b(
     seed: int = 2026,
     judge_device: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Execute Gate B: Reachability H_x, balanced 8-survivor bracket, unscreened audit & visual board."""
     dev = _resolve_device(device)
     items, task_counts = stratified_select(load_manifest(manifest_csv, split="dev"), limit, seed)
     if not items:
@@ -864,12 +814,10 @@ def run_gate_b(
     )
     bracket_ties = 0
 
-    # 3 primary single-axis test preferences covering all 3 control axes
     pref_specs = (("clean_+", (1., 0., 0.)), ("exp_+", (0., 1., 0.)), ("atm_+", (0., 0., 1.)))
     probe_families = ("a_res_only", "a_hf_only", "a_txt_only", "feature_only", "pixel_only", "pixel_plus", "b1", "full")
     tournament_families = ("feature_only", "pixel_plus", "pixel_only", "b1", "full")
 
-    # Pre-declare exact maximum judge call ceiling before launching:
     max_bracket_calls = len(items) * len(pref_specs) * (len(tournament_families) * 2 * max(0, min(n_candidates, 8) - 1) + 5 * 2)
     max_unscreened_calls = min(len(items), audit_scenes) * 2 * max(0, n_candidates - 1) * 2
     declared_call_ceiling = max_bracket_calls + max_unscreened_calls
@@ -917,7 +865,6 @@ def run_gate_b(
         audit_start = len(unscreened_audit_records)
         x, e, y0, roi = _gate_scene(item, crop_size, dev, cache, backbone)
 
-        # Generate candidate pools & reachability stats for every family once per scene
         pools: Dict[str, List[torch.Tensor]] = {}
         stats: Dict[str, Dict[str, object]] = {}
         for f_idx, fam in enumerate(probe_families):
@@ -934,7 +881,6 @@ def run_gate_b(
                 pools[fam] = imgs
                 stats[fam] = st
 
-        # Balanced 8-survivor tournament per preference
         for p_idx, (pkey, u_vec) in enumerate(pref_specs):
             u_t = torch.tensor([u_vec], device=dev, dtype=torch.float32)
             winners: Dict[str, int] = {}
@@ -958,7 +904,6 @@ def run_gate_b(
                 record_match(key, judge.duel(x, selected[left], selected[right], roi, pkey, y0=y0).m_vlm)
             m_fp = matchup_margins["feature_vs_pixel_plus"][-1]
 
-            # Blind human visual board card (feature_only vs pixel_plus)
             if len(board_cards) < 36:
                 uid = f"gateB_{s_idx:02d}_{pkey}"
                 title = f"{uid} ({item.task}) | Target: <code>{pkey}</code>"
@@ -969,7 +914,6 @@ def run_gate_b(
                     left=left, right=right, vlm_margin_feature_minus_pixel_plus=float(m_fp),
                 ))
 
-            # Unscreened full-pool audit on stratified scenes (first preference per scene)
             if item.id in audit_ids and p_idx == 0:
                 unscr: Dict[str, Dict[str, float]] = {}
                 for fam in ("feature_only", "pixel_plus"):

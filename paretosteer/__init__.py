@@ -1,4 +1,5 @@
-"""ParetoSteer: Safety-Constrained LoRA Post-Training for All-in-One Image Restoration."""
+# Load NumPy before PyTorch so Windows Conda environments initialize a single OpenMP runtime.
+import numpy  # noqa: F401
 
 from .backbone import (
     D_EXT,

@@ -1,15 +1,3 @@
-"""Official Qwen2.5-VL-3B-Instruct pairwise judge, shared-plan ROI bank, and MockJudge.
-
-Implements Codex Round-2 VLM requirements:
-  - Official HF AutoProcessor only in Phase 1 (zero custom GPU image processor).
-  - Supports BOTH 'packed' (single 504x364 2-row Diff-Zoom canvas, 234 visual tokens)
-    and 'multi' (separate Input/A/B images) modes for honest benchmarking & calibration.
-  - Deterministic input-fixed 3-box ROI bank B*(x) shared across all duels of an image.
-  - 7 fixed short prompts (36-46 tokens) + call-neutral directional/naturalness mixture.
-  - Single-token A/B/T boundary verification, stable FP32 log-sum-exp restricted probs,
-    full-vocabulary w_mass gate, exact swap antisymmetry m(B, A) == -m(A, B), m(A, A) == 0.
-"""
-
 from __future__ import annotations
 
 import math
@@ -25,7 +13,6 @@ from .data import tensor_to_pil
 from .metrics import r_target_reward, safety_penalty
 from .pixels import _luma_grad, rgb_to_luma
 
-# Exact 7 short prompts (never multiply quality prompts by sign(u_d) == -1!)
 PROMPTS: Dict[str, str] = {
     "qual": (
         "Top: Input, A, B; bottom: matched crops. Which candidate (A or B) looks more "
@@ -82,7 +69,6 @@ def prompt_key_for_u(
     rng: Optional[np.random.Generator] = None,
     force_directional: bool = False,
 ) -> str:
-    """Without rng use deterministic argmax. Pass rng for the stochastic p_dir mixture."""
     axes = ("clean", "exp", "atm")
     mags = np.array([abs(float(u[0])), abs(float(u[1])), abs(float(u[2]))], dtype=np.float64)
     total = float(mags.sum())
@@ -103,20 +89,11 @@ def compute_input_fixed_roi_bank(
     y0: torch.Tensor,
     roi_size: int = 84,
 ) -> List[Tuple[int, int, int, int]]:
-    """Deterministic 3-box input-fixed ROI bank B*(x) = [(x0, y0, x1, y1), ...].
-
-    Boxes:
-      0: maximum frozen residual |y0 - x|
-      1: darkest non-clipped shadow region in x
-      2: highest local texture/gradient region in y0
-    Strictly independent of candidate actions so all duels in a step share one fixed crop.
-    """
     _, _, H, W = x.shape
     ch = max(1, min(roi_size, H // 2 if H >= 64 else H))
     cw = max(1, min(roi_size, W // 2 if W >= 64 else W))
 
     def best_box(score_map: torch.Tensor) -> Tuple[int, int, int, int]:
-        # score_map: (1, 1, H, W)
         if H == ch and W == cw:
             return (0, 0, W, H)
         pooled = F.avg_pool2d(score_map, kernel_size=(ch, cw), stride=1)
@@ -129,16 +106,13 @@ def compute_input_fixed_roi_bank(
     xc = x.float().clamp(0.0, 1.0)
     y0c = y0.float().clamp(0.0, 1.0)
 
-    # Box 0: max frozen residual
     res_map = (y0c - xc).abs().mean(dim=1, keepdim=True)
     b_res = best_box(res_map)
 
-    # Box 1: darkest non-clipped shadow region (prefer Y in [0.02, 0.25])
     yx = rgb_to_luma(xc)
     shadow_score = (1.0 - yx) * (yx > 0.015).float()
     b_dark = best_box(shadow_score)
 
-    # Box 2: highest local gradient texture in y0
     gx, gy = _luma_grad(rgb_to_luma(y0c))
     b_tex = best_box(gx.abs() + gy.abs())
 
@@ -158,11 +132,6 @@ def build_diff_zoom_canvas(
     canvas_h: int = 364,
     draw_roi_outline: bool = False,
 ) -> Image.Image:
-    """Build 28-px aligned 2-row Diff-Zoom canvas: top [Input|A|B], bottom [ROI crops].
-
-    Note: draw_roi_outline defaults to False during VLM judging so red borders are never
-    misread as image artifacts; set True only for human inspection boards.
-    """
     panel_w = canvas_w // 3
     panel_h = canvas_h // 2
     x0, y0, x1, y1 = roi_box
@@ -193,7 +162,6 @@ def build_multi_images(
     roi_box: Tuple[int, int, int, int],
     panel_size: int = 252,
 ) -> List[Image.Image]:
-    """Build separate Input, A, B images (28-aligned) for multi-image VLM mode comparison."""
     out = []
     for t in (x, cand_a, cand_b):
         top, bot = _panels(tensor_to_pil(t), roi_box, (panel_size, panel_size))
@@ -212,10 +180,6 @@ def compute_swap_antisymmetric_margin(
     tau_high: float = 0.85,
     tie_thresh: float = 0.05,
 ) -> Dict[str, float]:
-    """Stable FP32 swap-antisymmetric margin with full-vocab mass gate.
-
-    Guarantees exact m(B, A) == -m(A, B) and m(A, A) == 0 without dividing by underflowed mass.
-    """
     id_a, id_b, id_t = token_ids
     idx = torch.tensor([id_a, id_b, id_t], device=logits_fwd.device, dtype=torch.long)
 
@@ -223,7 +187,6 @@ def compute_swap_antisymmetric_margin(
         z = logits.float().reshape(-1)
         log_p_full = F.log_softmax(z, dim=-1)
         w_mass = float(torch.exp(log_p_full[idx]).sum().item())
-        # Stable restricted probabilities via log_softmax on [A, B, T] directly
         q = F.softmax(z[idx], dim=-1)
         return (*q.tolist(), w_mass)
 
@@ -231,14 +194,13 @@ def compute_swap_antisymmetric_margin(
     qa2, qb2, qt2, w2 = side(logits_rev)
 
     s_fwd = qa1 - qb1
-    s_rev = qb2 - qa2  # reversed order: B in slot 2 corresponds to original A
+    s_rev = qb2 - qa2
     m_raw = 0.5 * (s_fwd + s_rev)
     w_pair = min(w1, w2)
     denom = max(1e-6, tau_high - tau_low)
     g_mass = max(0.0, min(1.0, (w_pair - tau_low) / denom))
     m_vlm = g_mass * m_raw
 
-    # Swap order consistency: both directions agree on winner (excluding ties)
     fwd_sign = 1 if s_fwd > tie_thresh else (-1 if s_fwd < -tie_thresh else 0)
     rev_sign = 1 if s_rev > tie_thresh else (-1 if s_rev < -tie_thresh else 0)
     raw_decisive = bool(fwd_sign or rev_sign)
@@ -256,7 +218,7 @@ def compute_swap_antisymmetric_margin(
         "w_mass_rev": float(w2),
         "w_pair": float(w_pair),
         "g_mass": float(g_mass),
-        "pos_bias_raw": float(0.5 * ((qa1 - qb1) + (qa2 - qb2))),  # >0 means prefers left slot A
+        "pos_bias_raw": float(0.5 * ((qa1 - qb1) + (qa2 - qb2))),
         "raw_decisive": float(raw_decisive),
         "abstained": float(abstained),
         "swap_consistent_raw": float(consistent),
@@ -285,7 +247,6 @@ class DuelRecord:
 
 
 class BasePairwiseJudge:
-    """Common interface for Qwen2.5-VL judge and deterministic dry-run MockJudge."""
 
     def __init__(self, mode: str = "packed") -> None:
         self.mode = mode
@@ -318,7 +279,6 @@ class BasePairwiseJudge:
 
 
 class QwenVLMJudge(BasePairwiseJudge):
-    """Official HuggingFace Qwen2.5-VL-3B-Instruct pairwise judge (zero custom GPU processor)."""
 
     def __init__(
         self,
@@ -387,7 +347,6 @@ class QwenVLMJudge(BasePairwiseJudge):
         images_per_sample: List[List[Image.Image]],
         prompt_text: str,
     ) -> Tuple[torch.Tensor, Dict[str, object]]:
-        """Run one forward pass for a batch of directional comparisons with use_cache=False."""
         texts = []
         flat_images: List[Image.Image] = []
         for imgs in images_per_sample:
@@ -408,7 +367,6 @@ class QwenVLMJudge(BasePairwiseJudge):
         grid_list = grid.detach().cpu().tolist() if isinstance(grid, torch.Tensor) else None
         vis_tokens = 0
         if grid_list is not None:
-            # Qwen2.5-VL 2x2 spatial merge -> (t * h * w) // 4 per image
             vis_tokens = int(sum((int(g[0]) * int(g[1]) * int(g[2])) // 4 for g in grid_list) // max(1, len(texts)))
 
         meta = {
@@ -456,7 +414,6 @@ class QwenVLMJudge(BasePairwiseJudge):
 
 
 class MockJudge(BasePairwiseJudge):
-    """Deterministic local dry-run judge for CI/laptop smoke tests (NEVER used for scientific claims)."""
 
     def _utility(self, x: torch.Tensor, y: torch.Tensor, y0: torch.Tensor, prompt_key: str) -> float:
         safe = safety_penalty(y, y0)

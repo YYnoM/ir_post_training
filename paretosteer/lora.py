@@ -1,5 +1,3 @@
-"""Mergeable pointwise adapters for InstructIR."""
-
 import math
 from contextvars import ContextVar
 from copy import deepcopy
@@ -11,6 +9,7 @@ from .backbone import assets_sha256
 
 _gate = ContextVar("rank_gate", default=None)
 _ROOTS = ("middle_blks", "decoders", "dec_cond")
+_MODULES = ("conv1", "conv3", "conv4", "conv5")
 
 
 def _run(module, gate, *args):
@@ -81,7 +80,7 @@ class PreferenceLoRAGate(nn.Module):
 class LoRAInstructIR(nn.Module):
     def __init__(
         self, backbone, rank=8, alpha=8.0, dropout=0.0, use_checkpoint=False,
-        target_roots=_ROOTS, target_modules=("conv1", "conv3", "conv4", "conv5"), pref_dim=None,
+        target_roots=_ROOTS, target_modules=_MODULES, pref_dim=None,
     ):
         super().__init__()
         self.backbone = deepcopy(backbone).requires_grad_(False)
@@ -167,3 +166,54 @@ class LoRAInstructIR(nn.Module):
             raise ValueError("Adapter keys or tensor shapes mismatch")
         for k in keys:
             state[k].copy_(sd_in[k])
+
+
+@torch.no_grad()
+def compose_lora_backbone(base, weighted_paths, device=None):
+    """Merge ungated explorer deltas, rounding only once to the backbone dtype."""
+    weighted_paths = tuple(weighted_paths)
+    if not weighted_paths:
+        raise ValueError("Expected at least one adapter")
+    digest = assets_sha256()
+    targets = {
+        f"backbone.{name}.{key}": getattr(block, key)
+        for name, block in base.named_modules()
+        if type(block).__name__ == "NAFBlock" and name.partition(".")[0] in _ROOTS
+        for key in _MODULES
+    }
+    if not targets:
+        raise ValueError("No LoRA targets in backbone")
+    keys = {f"{name}.lora_{side}.weight" for name in targets for side in ("a", "b")}
+    parts = []
+    for weight, path in weighted_paths:
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        cfg, state = data["config"], data["state_dict"]
+        rank, alpha = cfg.get("rank"), cfg.get("alpha")
+        if (
+            cfg.get("assets_sha256") != digest or cfg.get("target_roots") != _ROOTS
+            or cfg.get("target_modules") != _MODULES or cfg.get("pref_dim", False) is not None
+            or type(rank) is not int or rank <= 0 or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha) or not math.isfinite(weight)
+        ):
+            raise ValueError(f"Incompatible adapter configuration or weight: {path}")
+        if state.keys() != keys:
+            raise ValueError(f"Adapter keys mismatch: {path}")
+        for name, conv in targets.items():
+            a, b = state[f"{name}.lora_a.weight"], state[f"{name}.lora_b.weight"]
+            if (
+                not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor)
+                or a.shape != (rank, conv.in_channels, 1, 1) or b.shape != (conv.out_channels, rank, 1, 1)
+            ):
+                raise ValueError(f"Adapter tensor shapes mismatch: {path}, {name}")
+        parts.append((weight * (alpha / rank), state))
+
+    model = deepcopy(base).to(device)
+    for name in targets:
+        conv = model.get_submodule(name.removeprefix("backbone."))
+        delta = torch.zeros_like(conv.weight, dtype=torch.float32).flatten(1)
+        for scale, state in parts:
+            a = state[f"{name}.lora_a.weight"].flatten(1).to(delta)
+            b = state[f"{name}.lora_b.weight"].flatten(1).to(delta)
+            delta.add_(b @ a, alpha=scale)
+        conv.weight.copy_(conv.weight.float() + delta.view_as(conv.weight))
+    return model.eval()

@@ -6,18 +6,40 @@ RUN="${SCRIPT_NAME%.sh}_$(date -u +%Y%m%dT%H%M%SZ)_$$"
 OUT="runs/$RUN"
 LOGS="logs/$RUN"
 mkdir -p "$OUT" "$LOGS"
+default_judge_device() {
+  local py="${BASE_PYTHON:-${VLM_PYTHON:-python}}"
+  "$py" -c 'import torch; print("cuda:1" if torch.cuda.device_count() >= 2 else "cuda:0")' 2>/dev/null || echo cuda:0
+}
+require_bool_vars() {
+  local v
+  for v in "$@"; do
+    if [[ "${!v}" != "0" && "${!v}" != "1" ]]; then
+      echo "[ERROR] $v must be 0 or 1 (got '${!v}')" >&2
+      exit 2
+    fi
+  done
+}
+JUDGE_DEVICE=${JUDGE_DEVICE:-$(default_judge_device)}
 PKG_PATH="$PWD/$RUN.tar.gz"
 PKG_TMP="$PKG_PATH.tmp"
 finish() {
   local run_status=$?
-  local status=$run_status
-  local archive_ok=0
   trap - EXIT INT TERM
   set +e
+  local status=$run_status
+  local archive_ok=0
+  local extra=()
+  if [[ "$SCRIPT_REL" != scripts/run_shootout_e1.sh && -f scripts/run_shootout_e1.sh ]]; then
+    extra+=(scripts/run_shootout_e1.sh)
+  fi
+  if [[ -d verifications/artifacts ]]; then
+    extra+=(verifications/artifacts)
+  fi
   echo "$run_status" > "$LOGS/run_exit_code"
   rm -f "$PKG_TMP"
   if tar --exclude='*/tensors/*.pt' --exclude='*.safetensors' --exclude='*.pth' --exclude='*.bin' \
-      -czf "$PKG_TMP" "$OUT" "$LOGS" "$SCRIPT_REL" scripts/_common.sh requirements_vlm.txt paretosteer/*.py &&
+      -czf "$PKG_TMP" "$OUT" "$LOGS" "$SCRIPT_REL" scripts/_common.sh scripts/preflight_gpu.sh \
+      requirements_vlm.txt paretosteer/*.py verifications/*.py ${extra[@]+"${extra[@]}"} &&
       tar -tzf "$PKG_TMP" >/dev/null 2>&1 && mv -f "$PKG_TMP" "$PKG_PATH"; then
     archive_ok=1
     ls -lh "$PKG_PATH"
@@ -67,7 +89,8 @@ provenance() {
       "$py" --version
       "$py" -m pip list
     done
-    sha256sum paretosteer/*.py "$SCRIPT_REL" scripts/_common.sh requirements_vlm.txt "$MANIFEST" "$CACHE"
+    sha256sum paretosteer/*.py verifications/*.py "$SCRIPT_REL" scripts/_common.sh scripts/preflight_gpu.sh \
+      requirements_vlm.txt "$MANIFEST" "$CACHE"
   } > "$LOGS/provenance.txt" 2>&1
 }
 run() {

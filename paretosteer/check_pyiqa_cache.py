@@ -1,5 +1,3 @@
-"""Warm or verify the complete IQA forward path."""
-
 import os
 import socket
 from pathlib import Path

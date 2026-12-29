@@ -1,5 +1,3 @@
-"""Strict input-only manifest loader and scene-isolation guard for GT-free Gate A/B."""
-
 from __future__ import annotations
 
 import csv
@@ -31,7 +29,6 @@ def _is_gt_target_path(raw_path: Path, resolved: Path, base_dir: Path) -> bool:
     for path in (raw_path, resolved):
         if _has_gt_token(path.stem):
             return True
-        # Ignore ancestors of the dataset, but inspect all parents of external targets.
         if path.is_absolute() and path.is_relative_to(base_dir):
             path = path.relative_to(base_dir)
         if any(_has_gt_token(part) for part in path.parent.parts):
@@ -39,8 +36,6 @@ def _is_gt_target_path(raw_path: Path, resolved: Path, base_dir: Path) -> bool:
     return False
 
 
-# Official evaluation benchmark tokens strictly forbidden in GT-free training/dev allowlist.
-# Checked against path components (case-insensitive) to prevent accidental provenance leaks.
 FORBIDDEN_BENCHMARK_TOKENS: Tuple[str, ...] = (
     "polyu",
     "rtts",
@@ -72,6 +67,14 @@ class SceneItem:
     prompt_key: str
 
 
+def scene_cluster_id(scene_id: str, task: str | None = None) -> str:
+    text = str(scene_id)
+    leaf = text.split("/")[-1]
+    m = re.match(r"^(s\d+)[_-]", leaf, re.I)
+    prefix = task or (text.split("/")[0] if "/" in text else "scene")
+    return f"{prefix}/{m.group(1).lower()}" if m else text
+
+
 def _check_forbidden_provenance(path_str: str) -> Optional[str]:
     parts = re.findall(r"[a-z0-9]+", path_str.lower())
     for part in parts:
@@ -88,7 +91,6 @@ def load_manifest(
     split: Optional[str] = None,
     allow_benchmark_names: bool = False,
 ) -> List[SceneItem]:
-    """Load strictly input-only manifest with hard scene-ID split isolation & provenance guard."""
     csv_path = Path(csv_path).resolve()
     base_dir = csv_path.parent
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
@@ -167,11 +169,6 @@ def load_image_tensor(
     max_side: int = 0,
     device: Optional[torch.device | str] = None,
 ) -> torch.Tensor:
-    """Load RGB image as FP32 (1, 3, H, W) tensor in [0, 1].
-
-    If crop_size > 0, performs deterministic center crop (if image >= crop_size).
-    If max_side > 0 and max(H, W) > max_side, resizes preserving aspect ratio via bicubic.
-    """
     with Image.open(path) as im:
         if min(im.size) < 16:
             raise ValueError(f"Minimum image dimension is 16: {path}")
@@ -195,7 +192,6 @@ def load_image_tensor(
 
 
 def tensor_to_pil(img: torch.Tensor) -> Image.Image:
-    """Convert (1, 3, H, W) or (3, H, W) float tensor in [0, 1] to 8-bit RGB PIL Image."""
     if img.ndim == 4:
         img = img[0]
     arr = (img.detach().float().clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
@@ -210,17 +206,6 @@ def prepare_manifest_from_dir(
     allow_benchmark_names: bool = False,
     relative_paths: bool = True,
 ) -> Tuple[Path, Dict[str, int]]:
-    """Build an input-only scene-grouped CSV manifest from `<root>/<task>/*` images.
-
-    Directory convention:
-      <root_dir>/
-        denoising/  (files or per-scene subfolders)
-        lol/
-        dehazing/
-        deraining/
-        deblurring/
-        backlit/    (maps to prompt_key='lol' or 'enhancement')
-    """
     if not 0 <= confirm_ratio < 1 or per_task < 1:
         raise ValueError("Expected 0 <= confirm_ratio < 1 and per_task >= 1")
     root_dir = Path(root_dir).resolve()
@@ -231,7 +216,6 @@ def prepare_manifest_from_dir(
     for task_dir in sorted(p for p in root_dir.iterdir() if p.is_dir()):
         task = task_dir.name.lower()
         prompt_key = task if task in ALL_PROMPT_KEYS else ("lol" if "backlit" in task or "low" in task else "ambiguous")
-        # Skip an optional input bucket, then group by first-level subdir if present, else by filename stem as scene_id
         scenes: Dict[str, Path] = {}
         for p in sorted(task_dir.rglob("*")):
             if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
@@ -242,7 +226,6 @@ def prepare_manifest_from_dir(
             if len(rel_parts) > 1 and rel_parts[0].lower() in INPUT_BUCKET_DIRS:
                 rel_parts = rel_parts[1:]
             scene_key = f"{task}/{rel_parts[0] if len(rel_parts) > 1 else p.stem}"
-            # Take strictly one representative frame per scene_id to prevent burst/video duplication
             scenes.setdefault(scene_key, p)
 
         scene_items = list(scenes.items())[:per_task]
@@ -271,13 +254,11 @@ def prepare_manifest_from_dir(
         writer.writeheader()
         writer.writerows(rows)
 
-    # Immediately validate written manifest
     load_manifest(dest_csv, allow_benchmark_names=allow_benchmark_names)
     return dest_csv, counts
 
 
 def stratified_select(items: Sequence[SceneItem], limit: int, seed: int) -> Tuple[List[SceneItem], Dict[str, int]]:
-    """Sample without replacement, rotating evenly among nonempty tasks."""
     rng = np.random.default_rng(seed)
     groups = {}
     for item in items:
