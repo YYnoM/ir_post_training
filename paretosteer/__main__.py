@@ -112,12 +112,22 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--pyiqa-models", default="maniqa-pipal,musiq,topiq_nr", help="Optional offline IQA models, empty to disable")
     evaluate.add_argument("--require-all-iqa", action="store_true")
     evaluate.add_argument("--no-blind-audit", dest="blind_audit", action="store_false")
-    for command in (gate, replay, mine, score, evaluate):
+    paired = sub.add_parser("eval-paired", help="Evaluate native-resolution images with optional ground truth")
+    paired.add_argument("--adapters", nargs="+", help="Comma- or space-separated [name=]path entries")
+    paired.add_argument("--strengths", default="0,0.25,0.5,0.75,1.0")
+    paired.add_argument("--psnr-budgets", default="0.25,0.5,1.0")
+    paired.add_argument("--tile", type=int, default=0)
+    paired.add_argument("--tile-overlap", type=int, default=32)
+    paired.add_argument("--fr-iqa", default="")
+    paired.add_argument("--nr-iqa", default="")
+    paired.add_argument("--save-candidates-dir", type=Path)
+    for command in (gate, replay, mine, score, evaluate, paired):
         command.add_argument("--out", type=Path, required=True)
-    for command in (gate, mine, evaluate):
+    for command in (gate, mine, evaluate, paired):
         for name in ("manifest", "cache"):
             command.add_argument("--" + name, type=Path, required=True)
         command.add_argument("--device", default="cuda")
+    for command in (gate, mine, evaluate):
         command.add_argument("--crop", type=int, default=256)
         command.add_argument("--limit", type=int, default=20 if command is gate else 0)
         command.add_argument("--seed", type=int, default=2026)
@@ -252,6 +262,11 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     _validate_numbers(parser, args)
+    if args.cmd == "eval-paired":
+        from .eval_paired import eval_paired
+
+        print(json.dumps(eval_paired(**{k: v for k, v in vars(args).items() if k != "cmd"}), indent=2))
+        return
     if args.cmd in ("gate-a-7b", "replay-ww-7b", "mine-candidates", "score-queue-7b", "eval-adapters"):
         from .judge_7b import replay_winner_duels_7b, run_gate_a_7b, score_candidate_queue_7b
         from .mine_pairs import mine_candidates

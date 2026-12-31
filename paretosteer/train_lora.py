@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from . import losses
 from .backbone import load_frozen_instructir
 from .check_pyiqa_cache import offline_guard
-from .data import default_max_side_for_task, load_image_tensor, load_manifest
+from .data import default_max_side_for_task, load_image_tensor, load_manifest, scene_cluster_id
 from .gates import _atomic_write, _resolve_device, load_text_cache
 from .lora import LoRAInstructIR
 
@@ -63,7 +63,7 @@ def sample_training_batches(items, steps, batch_size, seed, task_temp=0.5):
     groups = defaultdict(lambda: defaultdict(list))
     for item in items:
         scene = getattr(item, "scene_id", None)
-        groups[item.task][item.id if scene is None else scene].append(item)
+        groups[item.task][scene_cluster_id(item.id if scene is None else scene, item.task)].append(item)
 
     def cycle(values):
         pool = list(values)
@@ -139,14 +139,13 @@ def train_lora_pref(
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         if line.strip():
             row = json.loads(line)
+            if row.get("split") != "dev":
+                raise ValueError(f"Only dev preference pairs are allowed, got split={row.get('split')!r}")
+            if row.get("win_is_safe_v21") is not True:
+                raise ValueError(f"Unsafe or unverified winner in preference pair {row.get('id', '<unknown>')}")
             for k in ("input_path", "win_path", "lose_path"):
                 row[k] = path.parent / row[k]
-            it = SimpleNamespace(**row)
-            if getattr(it, "split", "dev") != "dev":
-                raise ValueError(f"Only dev preference pairs are allowed, got split={it.split!r}")
-            if getattr(it, "win_is_safe_v21", True) is not True:
-                raise ValueError(f"Unsafe winner in preference pair {getattr(it, 'id', '<unknown>')}")
-            items.append(it)
+            items.append(SimpleNamespace(**row))
     excluded_unsafe = 0
     if exclude_unsafe_pairs:
         kept = [it for it in items if getattr(it, "pair_type", None) != "safe_vs_unsafe"]

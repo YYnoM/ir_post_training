@@ -891,6 +891,8 @@ class PostTrainMilestone1Tests(unittest.TestCase):
             replay.load_adapter(path)
             actual = model(x, text)
             self.assertTrue(torch.equal(actual, replay(x, text)))
+            with self.assertRaisesRegex(ValueError, "pref_u requires a preference-gated adapter"):
+                replay(x, text, pref_u=0.0)
             with self.assertRaisesRegex(ValueError, "pref_u_fixed requires a preference-gated adapter"):
                 replay.export_merged_backbone(torch.zeros(3))
             merged = replay.export_merged_backbone()
@@ -949,7 +951,12 @@ class PostTrainMilestone1Tests(unittest.TestCase):
             gate = PreferenceLoRAGate(dim)
             u = torch.zeros(2, dim)
             self.assertTrue(torch.equal(gate(u), torch.zeros(2, 8, 1, 1)))
+            self.assertTrue(torch.equal(gate(u[0]), gate(u[:1])))
+            for bad in (torch.zeros(1, dim + 1), u.unsqueeze(0), u + float("inf"), u + float("nan")):
+                with self.assertRaises(ValueError):
+                    gate(bad)
             if dim == 1:
+                self.assertTrue(torch.equal(gate(u[:, 0]), gate(u)))
                 self.assertTrue(torch.equal(gate(u + 1), torch.ones(2, 8, 1, 1)))
         base = load_frozen_instructir("cpu")
         model = LoRAInstructIR(base, pref_dim=1, use_checkpoint=True)
@@ -958,7 +965,12 @@ class PostTrainMilestone1Tests(unittest.TestCase):
                 torch.nn.init.normal_(m.lora_b.weight, std=0.001)
         x, t = torch.rand(1, 3, 32, 32), torch.randn(1, 256)
         self.assertTrue(torch.equal(model(x, t, torch.zeros(1, 1)), base(x, t)))
-        self.assertTrue(torch.equal(model(x, t), model(x, t, torch.ones(1, 1))))
+        with self.assertRaisesRegex(ValueError, "pref_u is required"):
+            model(x, t)
+        with self.assertRaisesRegex(ValueError, "pref_u_fixed is required"):
+            model.export_merged_backbone()
+        self.assertTrue(torch.equal(model(x, t, 0.), base(x, t)))
+        self.assertTrue(torch.equal(model.export_merged_backbone(pref_u_fixed=0.)(x, t), base(x, t)))
         u = torch.tensor([[0.4]])
         y = model(x, t, u)
         y.mean().backward()
@@ -1047,6 +1059,53 @@ class PostTrainMilestone1Tests(unittest.TestCase):
         self.assertLess(out["l_lift"].item(), 0)
         self.assertEqual(out["l_drop"].item(), 0)
 
+    def test_abstention_keeps_only_anchor_and_safety(self):
+        from .losses import margin_ranking_loss, sc_dpo_loss
+
+        ref = torch.full((2, 3, 16, 16), 0.4)
+        y = (ref - 0.1).requires_grad_()
+        for loss in (margin_ranking_loss, sc_dpo_loss):
+            args = y, ref, ref + 0.1, ref
+            full = loss(*args)
+            self.assertEqual(full["loss"], loss(*args, quality_weight=1)["loss"])
+            zero = loss(*args, quality_weight=0)
+            for key in ("l_pref", "l_win", "l_pos"):
+                if key in full:
+                    self.assertGreater(full[key], 0)
+                    self.assertEqual(zero[key], 0)
+            anchor = 0.05 * zero["l_ref"] + 2 * zero["l_safe"]
+            self.assertEqual(zero["loss"], anchor)
+            mixed = loss(*args, quality_weight=[0, 1])
+            grad = torch.autograd.grad(mixed["loss"] - anchor, y)[0]
+            self.assertEqual(grad[0].abs().sum(), 0)
+            self.assertGreater(grad[1].abs().sum(), 0)
+
+    def test_oob_safety_and_psnr_cap(self):
+        y = torch.ones(1, 3, 16, 16)
+        for penalty, key in ((metrics.safety_penalty_v2, "is_safe"), (metrics.safety_penalty_v21, "is_safe_v21")):
+            self.assertTrue(penalty(y, y)[key])
+            bad = penalty(y, y, y_raw=y + .02)
+            self.assertTrue(bad["fail_oob"])
+            self.assertFalse(bad[key])
+            self.assertTrue(penalty(y, y, y_raw=y + .02, tau_oob=.03)[key])
+        base = torch.tensor([.4, .4, .5, .5, .4]).view(-1, 1, 1, 1)
+        cand = torch.tensor([.1, .8, .5, .7, .4]).view_as(base)
+        gt = torch.full_like(base, .5)
+        cap = metrics.exact_psnr_strength_cap
+        with self.assertRaises(ValueError):
+            cap(base, cand, gt, -.1)
+        torch.testing.assert_close(cap(base, cand, gt, 0), torch.tensor([0., .5, 1., 0., 1.]))
+        s = cap(base, cand, gt, .5)
+        at_cap = base + s[:, None, None, None] * (cand - base)
+        drop = metrics.psnr_batch(base, gt) - metrics.psnr_batch(at_cap, gt)
+        torch.testing.assert_close(drop, torch.tensor([.5, .5, 0., 0., 0.]), atol=1e-5, rtol=0)
+        small = (y * .004).half()
+        self.assertAlmostEqual(cap(small, small * 2, small * 0, .5).item(), 10**.025 - 1, places=6)
+        raw = torch.tensor([[-.2, .5], [1.2, .25], [.25, 1.2]]).view(3, 2, 1, 1, 1)
+        torch.testing.assert_close(cap(*raw, .5), cap(*raw.clamp(0, 1), .5))
+        half = torch.tensor([.2, 1., .5], dtype=torch.float16).view(3, 1, 1, 1, 1)
+        torch.testing.assert_close(cap(*half, 0), cap(*half.float(), 0))
+
     def test_photometric_guards_and_highlight_rolloff(self):
         ramp = torch.linspace(.05, .95, 64).view(1, 1, 1, 64).expand(1, 3, 32, 64)
         ref = ramp * torch.tensor([1., .90, .75]).view(1, 3, 1, 1)
@@ -1129,6 +1188,9 @@ class PostTrainMilestone1Tests(unittest.TestCase):
         counts = Counter(item.scene_id for batch in batches for item in batch)
         self.assertEqual(counts, {0: 20, 1: 20, 2: 20, 3: 20, 4: 40})
         self.assertEqual(sum(item.id == 0 for batch in batches for item in batch), 10)
+        views = [SimpleNamespace(task="a", scene_id=s) for s in ("s1_a", "S1-b", "s2_a")]
+        counts = Counter(i.scene_id for b in sample_training_batches(views, 10, 2, 7) for i in b)
+        self.assertEqual(counts, {"s1_a": 5, "S1-b": 5, "s2_a": 10})
 
     def test_training(self):
         from .train_lora import train_lora_light, train_lora_pref
@@ -1159,6 +1221,7 @@ class PostTrainMilestone1Tests(unittest.TestCase):
                 json.dumps(
                     dict(
                         id="one",
+                        split="dev", win_is_safe_v21=True,
                         task="denoising",
                         prompt_key="denoising",
                         input_path=str(img),
@@ -1944,10 +2007,10 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             rows = [
                 dict(id="p", task="denoising", prompt_key="denoising", input_path=str(img),
                      win_path="win.pt", lose_path=str(img), pair_type="safe_beats_y0",
-                     win_cand_id="adapter_0", weight=1.0, crop_size=32, max_side=0),
+                     win_cand_id="adapter_0", weight=1.0, crop_size=32, max_side=0, split="dev", win_is_safe_v21=True),
                 dict(id="u", task="denoising", prompt_key="denoising", input_path=str(img),
                      win_path=str(img), lose_path="win.pt", pair_type="safe_vs_unsafe",
-                     win_cand_id="y0", weight=1.0, crop_size=32, max_side=0),
+                     win_cand_id="y0", weight=1.0, crop_size=32, max_side=0, split="dev", win_is_safe_v21=True),
             ]
             pair_path = root / "pairs.jsonl"
             pair_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf8")
@@ -2155,9 +2218,11 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             torch.save((t + 0.03).clamp(0, 1), root / "win.pt")
             rows = [
                 dict(id="p", task="denoising", prompt_key="denoising", input_path=str(img),
-                     win_path="win.pt", lose_path=str(img), pair_type="safe_beats_y0", weight=1.0, crop_size=32, max_side=0),
+                     split="dev", win_is_safe_v21=True, win_path="win.pt", lose_path=str(img),
+                     pair_type="safe_beats_y0", weight=1.0, crop_size=32, max_side=0),
                 dict(id="u", task="denoising", prompt_key="denoising", input_path=str(img),
-                     win_path="win.pt", lose_path=str(img), pair_type="safe_vs_unsafe", weight=1.0, crop_size=32, max_side=0),
+                     split="dev", win_is_safe_v21=True, win_path="win.pt", lose_path=str(img),
+                     pair_type="safe_vs_unsafe", weight=1.0, crop_size=32, max_side=0),
             ]
             pair_path = root / "pairs.jsonl"
             pair_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf8")
@@ -2176,7 +2241,8 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             pair_path.write_text(json.dumps(rows[1]), encoding="utf8")
             with self.assertRaisesRegex(ValueError, "excluding safe_vs_unsafe"):
                 train_lora_pref(pair_path, cache, root / "empty", exclude_unsafe_pairs=True, device="cpu")
-            for bad_row in (dict(rows[0], split="confirm"), dict(rows[0], win_is_safe_v21=False)):
+            missing = [{k: v for k, v in rows[0].items() if k != key} for key in ("split", "win_is_safe_v21")]
+            for bad_row in (*missing, dict(rows[0], split="confirm"), dict(rows[0], win_is_safe_v21=False)):
                 pair_path.write_text(json.dumps(bad_row), encoding="utf8")
                 with self.assertRaises(ValueError):
                     train_lora_pref(pair_path, cache, root / "badrow", device="cpu")
@@ -2519,6 +2585,120 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             self.assertGreater(r_tr["stage1_truncation_rate"], 0.0)
             self.assertFalse(r_tr["tier1_gate_pass"])
 
+    def test_paired_tiles_manifest_and_offline_guards(self):
+        from .eval_paired import _manifest, _predict, _y601, eval_paired
+
+        x = torch.rand(1, 3, 39, 53)
+        def pointwise(t, p):
+            return t * 1.2 + p
+
+        for tile, overlap in ((64, 8), (24, 7), (44, 0)):
+            torch.testing.assert_close(_predict(pointwise, x, .1, tile, overlap), _predict(pointwise, x, .1, 0, 0))
+        torch.testing.assert_close(_y601(torch.eye(3).view(3, 3, 1, 1)).flatten(),
+                                   (16 + torch.tensor([65.481, 128.553, 24.966])) / 255)
+        for key in ("nr_iqa", "fr_iqa"):
+            for name in ("LIQE", "deqa-score", "Q_Align", "fgresq"):
+                with self.assertRaisesRegex(ValueError, "forbidden"):
+                    eval_paired(None, None, None, **{key: name})
+        for invalid in (dict(tile=16, tile_overlap=16), dict(strengths="0,nan"), dict(psnr_budgets="-1")):
+            with self.assertRaises(ValueError):
+                eval_paired(None, None, None, **invalid)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.new("RGB", (19, 24)).save(root / "x.png")
+            Image.new("RGB", (19, 25)).save(root / "g.png")
+            manifest = root / "paired.csv"
+            header = "id,scene_id,task,dataset,input_path,gt_path,prompt_key\n"
+            line = "a,s1,rain,id,x.png,,deraining\n"
+            padded = " a , s1 , rain , id , x.png ,   , deraining \n"
+            manifest.write_text(header + padded)
+            self.assertEqual(list(_manifest(manifest)), [dict(id="a", scene_id="s1", task="rain", dataset="id",
+                             input_path=str(root / "x.png"), gt_path="", prompt_key="deraining")])
+            for bad in (header + line + padded, header + line.replace("s1", " "), header + line.rsplit(",", 1)[0],
+                        header + line.replace("deraining", "bad"), header + line.replace(",,", ",g.png,"),
+                        header.replace("gt_path", "target") + line, header + line.strip() + ",extra"):
+                manifest.write_text(bad)
+                with self.assertRaises(ValueError):
+                    _manifest(manifest)
+            manifest.write_text(header + line.replace(",,", ",missing.png,"))
+            with self.assertRaises(FileNotFoundError):
+                _manifest(manifest)
+
+    def test_paired_sweep_oracles_and_candidates(self):
+        import os
+        from . import eval_paired as ep
+
+        def create_metric(name, device):
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            metric = Mock(metric_mode="FR" if name == "lpips" else "NR")
+            metric.eval.return_value = metric
+            metric.side_effect = lambda t, g=0: (t - g).abs().mean()
+            return metric
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest, cache = self.fixture(root)
+            for name, v in (("x", 51), ("gt", 153)):
+                Image.new("RGB", (31, 25), (v,) * 3).save(root / f"{name}.png")
+            manifest.write_text("id,scene_id,task,dataset,input_path,gt_path,prompt_key\n"
+                                "a,s1,clean,id,x.png,gt.png,denoising\n"
+                                "b,s2,clean,id,x.png,x.png,denoising\n"
+                                "c,s3,other,ood,gt.png,,denoising\n")
+            ad, gated, dest = root / "test.pt", root / "gated.pt", root / "candidates"
+            torch.save(dict(config=dict(assets_sha256={})), ad)
+            torch.save(dict(config=dict(assets_sha256={}, pref_dim=1)), gated)
+            base = Mock(side_effect=lambda t, p: t + (t > .5))  # Only c has an out-of-bounds baseline.
+            model = Mock(side_effect=lambda t, p: t + 1)
+            model.eval.return_value = model
+            with (patch.object(ep, "load_frozen_instructir", return_value=base),
+                  patch.object(ep, "LoRAInstructIR", return_value=model) as build,
+                  patch.dict("sys.modules", pyiqa=SimpleNamespace(create_metric=create_metric))):
+                with self.assertRaisesRegex(ValueError, "gated[.]pt"):
+                    ep.eval_paired(manifest, cache, root, device="cpu", adapters=[gated])
+                build.assert_not_called()
+                report = ep.eval_paired(manifest, cache, root, device="cpu", adapters=[ad], strengths="0,.25,.5,.999,1",
+                                        fr_iqa="lpips", nr_iqa="niqe", save_candidates_dir=dest)
+                self.assertEqual((base.call_count, model.call_count), (3, 3))
+                only = ep.eval_paired(manifest, cache, root / "baseline", device="cpu")
+                self.assertEqual(only["overall"]["adapters"], {})
+                self.assertEqual(only["overall"]["oracle_headroom"], {"psnr_gt": 0})
+            rows = [json.loads(line) for line in (root / "paired_rows.jsonl").read_text().splitlines()]
+            index = [json.loads(line) for line in (dest / "index.jsonl").read_text().splitlines()]
+            self.assertEqual((len(rows), len(index)), (18, 18))
+            self.assertEqual(len(list(dest.glob("*.png"))), len(index) - 3)
+            for i in range(0, len(rows), 6):
+                self.assertEqual(index[i]["path"], index[i + 1]["path"])
+                self.assertEqual([r["c_oob"] for r in rows[i:i + 2]], [0, 0])
+            y0, zero, quarter, half, near, full = rows[:6]
+            self.assertEqual([r["strength"] for r in rows[:6]], [0, 0, .25, .5, .999, 1])
+            self.assertEqual(zero["L1_255"], 0)
+            self.assertTrue(quarter["is_safe_v21"])
+            self.assertFalse(half["fail_oob"])
+            self.assertTrue(half["fail_graywash"])
+            self.assertTrue(near["fail_oob"] and full["fail_oob"])
+            self.assertAlmostEqual(near["c_oob"], .199, places=6)
+            self.assertAlmostEqual(full["c_oob"], .2, places=6)
+            self.assertAlmostEqual(rows[-3]["c_oob"], .3, places=6)  # lerp(1, 1.6, .5)
+            self.assertEqual(half["psnr_gt"], 100)
+            self.assertNotEqual(half["psnr_y0"], half["psnr_gt"])
+            with Image.open(dest / index[3]["path"]) as im:
+                self.assertEqual((im.size, im.getpixel((0, 0))), ((31, 25), (153, 153, 153)))
+            self.assertIn("niqe", rows[-1])
+            self.assertFalse({"psnr_gt", "ssim_gt", "psnr_y_gt", "ssim_y_gt", "lpips", "s_max"} & rows[-1].keys())
+            self.assertEqual(report["by_task"]["other"]["oracle_headroom"], {})
+            self.assertEqual(report["by_task"]["other"]["safe_oracle_headroom"], {})
+            self.assertEqual(report["by_dataset"]["id"]["n_gt"], 2)
+            summary = report["overall"]
+            self.assertEqual(ep._summary(rows[::-1]), summary)
+            self.assertEqual(summary["y0"]["safe_rate"], 1)
+            self.assertEqual(summary["adapters"]["test"]["0.0"]["safe_rate"], 1)
+            self.assertEqual(summary["adapters"]["test"]["1.0"]["safe_rate"], 0)
+            self.assertEqual(summary["s_max"]["test"]["0.5"]["p50"], .5)
+            self.assertAlmostEqual(summary["oracle_headroom"]["lpips"], .2)
+            self.assertAlmostEqual(summary["oracle_headroom"]["psnr_gt"], (100 - y0["psnr_gt"]) / 2)
+            self.assertAlmostEqual(summary["safe_oracle_headroom"]["lpips"], .1)
+            self.assertAlmostEqual(summary["safe_oracle_headroom"]["psnr_gt"], (quarter["psnr_gt"] - y0["psnr_gt"]) / 2)
+
     def test_p0_eval_adapters_iqa_bootstrap_and_audit(self):
         from .eval_adapters import eval_adapters
         from .train_lora import train_lora_light
@@ -2545,7 +2725,7 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             self.assertTrue((root / "eval_on/eval_blind_audit.html").is_file())
             self.assertTrue((root / "eval_on/eval_answer_key.json").is_file())
             ad_stats = rep["splits"]["dev"]["adapters"]["a"]
-            for k in ("dnoise_rel", "fail_clip", "fail_struct", "fail_loc", "fail_halo", "fail_checker", "fail_bleach", "fail_graywash", "niqe_delta_ci95", "niqe_win_rate_vs_y0"):
+            for k in ("dnoise_rel", "fail_clip", "fail_oob", "fail_struct", "fail_loc", "fail_halo", "fail_checker", "fail_bleach", "fail_graywash", "niqe_delta_ci95", "niqe_win_rate_vs_y0"):
                 self.assertIn(k, ad_stats)
             self.assertEqual(rep["splits"]["dev"]["n_clusters"], 2)
             self.assertLessEqual(ad_stats["niqe_delta_ci95"][0], ad_stats["niqe_delta_ci95"][1])

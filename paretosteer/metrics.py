@@ -215,6 +215,21 @@ def psnr_batch(y: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     return -10.0 * torch.log10(mse.clamp_min(1e-10))
 
 
+def exact_psnr_strength_cap(y0, y_cand, gt, delta_db):
+    """Largest per-image strength within delta_db of the baseline RGB PSNR."""
+    if not math.isfinite(delta_db) or delta_db < 0:
+        raise ValueError("Expected a finite nonnegative PSNR budget")
+    dtype = torch.promote_types(y0.dtype, torch.float32)
+    y0, y_cand, gt = (t.to(dtype).clamp(0, 1) for t in (y0, y_cand, gt))
+    e, r = y0 - gt, y_cand - y0
+    dims = (1, 2, 3)
+    a, b, c = r.square().mean(dims), (e * r).mean(dims), e.square().mean(dims)
+    k = math.expm1(delta_db * math.log(10) / 10)
+    root = (b.square() + a * k * c).clamp_min(0).sqrt()
+    cap = ((root - b) / a.clamp_min(1e-12)).clamp(0, 1)
+    return torch.where(a <= 1e-12, 1.0, torch.where(c <= 1e-12, 0.0, cap))
+
+
 def ssim_batch(y: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     y1 = y.float().clamp(0.0, 1.0)
     y2 = ref.float().clamp(0.0, 1.0)
@@ -398,7 +413,7 @@ def _multiscale(y, y0, weights, c3, eps, *, safety):
 def safety_penalty_v2(
     y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
     struct_weight=5.0, loc_weight=3.0, halo_weight=2.0, weights=(0.5, 0.3, 0.2), c3=1e-4, eps=1e-6,
-    lo_thresh=0.015,
+    lo_thresh=0.015, tau_oob=0.01,
 ):
     ms, loc, halo = _multiscale(y, y0, weights, c3, eps, safety=True)
     d = added_clipping_penalty_v2(y, y0, lo_thresh=lo_thresh, y_raw=y_raw)
@@ -418,10 +433,12 @@ def safety_penalty_v2(
         + loc_weight * d["c_loc"]
         + halo_weight * d["c_halo"],
         fail_clip=d["c_clip"] > tau_clip,
+        fail_oob=d["c_oob"] > tau_oob,
         fail_struct=ms < tau_struct,
         fail_loc=ls < tau_loc,
         fail_halo=d["c_halo"] > tau_halo,
         is_safe=(d["c_clip"] <= tau_clip)
+        & (d["c_oob"] <= tau_oob)
         & (ms >= tau_struct)
         & (ls >= tau_loc)
         & (d["c_halo"] <= tau_halo),
@@ -503,13 +520,13 @@ def _photometric_penalty(y, y0, tau_bleach=0.010, tau_graywash=0.040):
 
 def safety_penalty_v21(
     y, y0, *, y_raw=None, tau_clip=0.02, tau_struct=0.90, tau_loc=0.78, tau_halo=0.02,
-    tau_checker=0.003, checker_weight=20.0, **v2_kwargs,
+    tau_checker=0.003, checker_weight=20.0, tau_oob=0.01, **v2_kwargs,
 ):
     # In already dark regions count a loss of >90% of the signal or a fall below
     # one 8-bit level. A fixed 0.015 band counts a smooth shadow gamma as clipping.
     shadow_floor = (0.1 * y0.float()).clamp(1 / 255, 0.015)
     result = safety_penalty_v2(
-        y, y0, y_raw=y_raw, tau_clip=tau_clip, tau_struct=tau_struct,
+        y, y0, y_raw=y_raw, tau_clip=tau_clip, tau_struct=tau_struct, tau_oob=tau_oob,
         tau_loc=tau_loc, tau_halo=tau_halo, lo_thresh=shadow_floor, **v2_kwargs,
     )
     result.update(checkerboard_penalty_v21(y, y0))

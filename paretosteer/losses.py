@@ -58,7 +58,8 @@ def margin_ranking_loss(
     pair_sep = charbonnier_distance(y_win, y_lose, eps, ssim_weight).detach()
     eff_margin = (0.5 * pair_sep).clamp_max(margin)
     pref = _weighted(F.relu(eff_margin + win - lose), quality_weight)
-    return {**out, "loss": out["loss"] + pref + lambda_win * win.mean(), "l_pref": pref, "l_win": win.mean(), "d_tw_mean": win.mean(), "d_tl_mean": lose.mean()}
+    win_term = _weighted(win, quality_weight)
+    return {**out, "loss": out["loss"] + pref + lambda_win * win_term, "l_pref": pref, "l_win": win_term, "d_tw_mean": win.mean(), "d_tl_mean": lose.mean()}
 
 
 def sc_dpo_loss(
@@ -77,8 +78,8 @@ def sc_dpo_loss(
     n_pref = improved.sum().clamp_min(1)
     per_sample = torch.where(rw <= 1e-6, F.relu(rl - tl), F.softplus(-logit) / beta_b)
     pref = _weighted(per_sample, quality_weight)
-    win_term = (improved * tw).mean()
-    pos = (improved * F.relu(tw - rw)).mean()
+    win_term = _weighted(improved * tw, quality_weight)
+    pos = _weighted(improved * F.relu(tw - rw), quality_weight)
     return {
         **out,
         "loss": out["loss"] + pref + lambda_win * win_term + lambda_pos * pos,

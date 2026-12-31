@@ -71,7 +71,12 @@ class PreferenceLoRAGate(nn.Module):
         self.net = nn.Sequential(nn.Linear(pref_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, rank))
 
     def forward(self, u):
-        u = u.to(self.net[0].weight)
+        weight = self.net[0].weight
+        u = torch.as_tensor(u, device=weight.device, dtype=weight.dtype)
+        if u.ndim < 2:
+            u = u.reshape(-1, 1) if self.pref_dim == 1 else u.reshape(1, -1)
+        if u.ndim != 2 or u.size(1) != self.pref_dim or not u.numel() or not torch.isfinite(u).all():
+            raise ValueError(f"Expected finite preferences with pref_dim={self.pref_dim}")
         g = self.net(u)
         g = u + u * (1 - u) * g if self.pref_dim == 1 else g - self.net(torch.zeros_like(u))
         return g[:, :, None, None]
@@ -98,7 +103,13 @@ class LoRAInstructIR(nn.Module):
                 self.backbone.set_submodule(name, _Checkpoint(m))
 
     def forward(self, inp, txtembd, pref_u=None):
-        gate = self.pref_gate(pref_u) if self.pref_gate is not None and pref_u is not None else None
+        if self.pref_gate is not None and pref_u is None:
+            raise ValueError("pref_u is required for a preference-gated adapter")
+        if pref_u is not None and self.pref_gate is None:
+            raise ValueError("pref_u requires a preference-gated adapter")
+        gate = self.pref_gate(pref_u) if self.pref_gate is not None else None
+        if gate is not None and gate.size(0) not in (1, inp.size(0)):
+            raise ValueError("Preference batch size mismatch")
         return _run(self.backbone, gate, inp, txtembd)
 
     def trainable_parameters(self):
@@ -112,6 +123,8 @@ class LoRAInstructIR(nn.Module):
 
     @torch.no_grad()
     def export_merged_backbone(self, pref_u_fixed=None):
+        if self.pref_gate is not None and pref_u_fixed is None:
+            raise ValueError("pref_u_fixed is required for a preference-gated adapter")
         if pref_u_fixed is not None and self.pref_gate is None:
             raise ValueError("pref_u_fixed requires a preference-gated adapter")
         model = deepcopy(self.backbone)

@@ -18,7 +18,7 @@ from .metrics import psnr_batch, safety_penalty_v21, ssim_batch
 from .mine_pairs import model_inputs, write_report, write_rows
 from .pixels import _hh1_mad, rgb_to_luma
 
-_FAIL_KEYS = ("fail_clip", "fail_struct", "fail_loc", "fail_halo", "fail_checker", "fail_bleach", "fail_graywash")
+_FAIL_KEYS = ("fail_clip", "fail_oob", "fail_struct", "fail_loc", "fail_halo", "fail_checker", "fail_bleach", "fail_graywash")
 
 
 def _named_paths(adapters):
@@ -55,8 +55,7 @@ def _offline_metrics(models, device):
     return metrics, unavailable
 
 
-def _measure(raw, y0, metrics):
-    y = raw.clamp(0, 1)
+def _baseline_metrics(y, y0, raw):
     ref = y0.expand_as(y)
     safe = safety_penalty_v21(y, ref, y_raw=raw)
     luma = rgb_to_luma(torch.cat((y0, y)))
@@ -66,13 +65,20 @@ def _measure(raw, y0, metrics):
     def saturation(t):
         return (t.amax(1) - t.amin(1)).mean((1, 2))
 
-    values = dict(
+    return dict(
         is_safe_v21=safe["is_safe_v21"], c_total_v21=safe["c_total_v21"], c_checker=safe["c_checker"],
+        c_oob=safe["c_oob"], dluma=luma[1:].mean((1, 2, 3)) - luma[0].mean(),
         **{k: safe[k] for k in _FAIL_KEYS},
         L1_255=(y - ref).abs().mean((1, 2, 3)) * 255, dgrad_rel=(grad[1:] - grad[0]) / grad[0].clamp_min(1e-6),
         dnoise_rel=(hh1[1:] - hh1[0]) / hh1[0].clamp_min(1e-6),
         dsat=saturation(y) - saturation(y0), psnr_y0=psnr_batch(y, ref), ssim_y0=ssim_batch(y, ref),
     )
+
+
+def _measure(raw, y0, metrics):
+    y = raw.clamp(0, 1)
+    ref = y0.expand_as(y)
+    values = _baseline_metrics(y, y0, raw)
     for name, metric in metrics.items():
         lower_better = bool(getattr(metric, "lower_better", False))
         scores = torch.stack([metric(t).reshape(()) for t in (y0, *y.split(1))])

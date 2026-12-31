@@ -129,6 +129,7 @@ def check_rwr_no_silent_fallback_and_sampler_cap() -> list[tuple[str, str]]:
         torch.save(t + 0.05, root / "bad.pt")
         row = dict(
             id="p0", scene_id="s0", task="lol", prompt_key="lol",
+            split="dev", win_is_safe_v21=True,
             input_path="x.pt", win_path="y0.pt", lose_path="bad.pt",
             win_cand_id="y0", lose_cand_id="bad", pair_type="safe_vs_unsafe", weight=1.0,
         )
