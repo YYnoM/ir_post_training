@@ -685,19 +685,25 @@ class DiagnosticTests(unittest.TestCase):
         import socket
         from .check_pyiqa_cache import check_cache
 
-        def forward(x):
-            self.assertEqual(tuple(x.shape), (1, 3, 224, 224))
-            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-            self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
-            with self.assertRaisesRegex(RuntimeError, "Network disabled"):
-                socket.getaddrinfo("localhost", 80)
-            return x.mean()
+        def create_metric(name, device):
+            metric = Mock(metric_mode="FR" if name == "lpips" else "NR")
+            metric.eval.return_value = metric
 
-        factory = Mock()
-        factory.return_value.eval.return_value = forward
-        with patch.dict("sys.modules", pyiqa=SimpleNamespace(create_metric=factory)):
-            result = check_cache("topiq_nr,liqe", "cpu", True)
-        self.assertEqual(set(result["scores"]), {"topiq_nr", "liqe"})
+            def forward(*xs):
+                self.assertEqual(len(xs), 2 if name == "lpips" else 1)
+                self.assertEqual(tuple(xs[0].shape), (1, 3, 224, 224))
+                self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
+                with self.assertRaisesRegex(RuntimeError, "Network disabled"):
+                    socket.getaddrinfo("localhost", 80)
+                return xs[0].mean()
+
+            metric.side_effect = forward
+            return metric
+
+        with patch.dict("sys.modules", pyiqa=SimpleNamespace(create_metric=create_metric)):
+            result = check_cache("topiq_nr,liqe,lpips", "cpu", True)
+        self.assertEqual(set(result["scores"]), {"topiq_nr", "liqe", "lpips"})
         self.assertTrue(result["cache_paths"])
 
     def test_diagnostic(self):
@@ -2653,6 +2659,11 @@ class PostTrainMilestone2Tests(unittest.TestCase):
             with (patch.object(ep, "load_frozen_instructir", return_value=base),
                   patch.object(ep, "LoRAInstructIR", return_value=model) as build,
                   patch.dict("sys.modules", pyiqa=SimpleNamespace(create_metric=create_metric))):
+                leak_dir = root / "leak_train"
+                leak_dir.mkdir()
+                Image.new("RGB", (31, 25), (153,) * 3).save(leak_dir / "renamed_gt.bmp")
+                with self.assertRaisesRegex(ValueError, "Pixel overlap detected.*gt_sha256"):
+                    ep.eval_paired(manifest, cache, root, device="cpu", exclude_sources=[leak_dir])
                 with self.assertRaisesRegex(ValueError, "gated[.]pt"):
                     ep.eval_paired(manifest, cache, root, device="cpu", adapters=[gated])
                 build.assert_not_called()
@@ -2662,6 +2673,7 @@ class PostTrainMilestone2Tests(unittest.TestCase):
                 only = ep.eval_paired(manifest, cache, root / "baseline", device="cpu")
                 self.assertEqual(only["overall"]["adapters"], {})
                 self.assertEqual(only["overall"]["oracle_headroom"], {"psnr_gt": 0})
+                self.assertEqual((only["overall"]["n_unique_inputs"], only["overall"]["n_unique_gt"]), (2, 2))
             rows = [json.loads(line) for line in (root / "paired_rows.jsonl").read_text().splitlines()]
             index = [json.loads(line) for line in (dest / "index.jsonl").read_text().splitlines()]
             self.assertEqual((len(rows), len(index)), (18, 18))

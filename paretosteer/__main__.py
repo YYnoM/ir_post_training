@@ -121,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     paired.add_argument("--fr-iqa", default="")
     paired.add_argument("--nr-iqa", default="")
     paired.add_argument("--save-candidates-dir", type=Path)
+    paired.add_argument("--exclude-sources", nargs="+", help="CSV manifests or image dirs whose pixel hashes must not overlap")
     for command in (gate, replay, mine, score, evaluate, paired):
         command.add_argument("--out", type=Path, required=True)
     for command in (gate, mine, evaluate, paired):

@@ -22,9 +22,15 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import numpy as np
 from PIL import Image, ImageDraw
 
-from paretosteer.data import default_max_side_for_task, load_image_tensor, load_manifest, tensor_to_pil
+from paretosteer.data import default_max_side_for_task, image_pixel_sha256, load_image_tensor, load_manifest, tensor_to_pil
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
+# Known official benchmark test-image pixel hashes that must never enter dev/confirm manifests
+# (e.g. LOL-v1 eval15 1.png & 55.png were renamed into LOL-v2-Real Train/Input as 00001.png & 00055.png).
+KNOWN_BENCHMARK_TEST_PIXEL_SHA256 = {
+    "a006ab08fe1125e75ab6fae8477c1df066737a95e12503266c6544a6a0598074": "LOL-v1 eval15/1.png",
+    "f0661afb088ffbad97cd817f4fd064d60e285c74d5f3a0e23fcd110dc15bdf9b": "LOL-v1 eval15/55.png",
+}
 
 
 def _scene_cluster(scene_id: str) -> str:
@@ -138,6 +144,27 @@ def run() -> list[tuple[str, str]]:
         findings.append(("ADVISORY", "D4 Degenerate crop warning: " + "; ".join(flat_or_dark_advisories)))
     else:
         findings.append(("PASS", "D4 No severe flat/dark crop degeneration outside low-light task"))
+
+    seen_hashes: dict[str, str] = {}
+    dup_pixels: list[str] = []
+    leaked_tests: list[str] = []
+    for it in (*dev_items, *confirm_items):
+        h = image_pixel_sha256(it.input_path)
+        if h in seen_hashes:
+            dup_pixels.append(f"{it.id}({it.split})=={seen_hashes[h]}")
+        seen_hashes[h] = f"{it.id}({it.split})"
+        if h in KNOWN_BENCHMARK_TEST_PIXEL_SHA256:
+            leaked_tests.append(f"{it.id}({it.split})=={KNOWN_BENCHMARK_TEST_PIXEL_SHA256[h]}")
+    if dup_pixels or leaked_tests:
+        findings.append((
+            "FAIL",
+            f"D5 Pixel-level leakage detected: duplicates={dup_pixels}, benchmark_test_overlaps={leaked_tests}",
+        ))
+    else:
+        findings.append((
+            "PASS",
+            f"D5 Zero pixel-SHA256 duplicates across {len(seen_hashes)} dev+confirm images and zero known benchmark test overlaps",
+        ))
 
     return findings
 

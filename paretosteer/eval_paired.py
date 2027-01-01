@@ -12,7 +12,7 @@ import torch
 
 from .backbone import ALL_PROMPT_KEYS, load_frozen_instructir
 from .check_pyiqa_cache import model_names, offline_guard
-from .data import load_image_tensor, tensor_to_pil
+from .data import collect_pixel_hashes, image_pixel_sha256, load_image_tensor, tensor_to_pil
 from .eval_adapters import _baseline_metrics, _named_paths, _offline_metrics
 from .gates import _resolve_device, load_text_cache
 from .lora import LoRAInstructIR
@@ -131,7 +131,10 @@ def _summary(rows):
                 oracle[key] = fmean(gains)
         return oracle
 
+    n_unique_inputs = len({r.get("input_sha256") or r["input_path"] for r in bases.values()})
+    n_unique_gt = len({r.get("gt_sha256") or r["gt_path"] for r in bases.values() if "psnr_gt" in r})
     return dict(n_images=len(images), n_gt=sum("psnr_gt" in r for r in bases.values()),
+                n_unique_inputs=n_unique_inputs, n_unique_gt=n_unique_gt,
                 y0=baseline, adapters=adapters, s_max=quantiles,
                 oracle_headroom=headroom(False), safe_oracle_headroom=headroom(True))
 
@@ -146,7 +149,8 @@ def _numbers(spec, upper=math.inf):
 @torch.inference_mode()
 def eval_paired(
     manifest, cache, out, *, adapters=None, device="cuda", tile=0, tile_overlap=32,
-    strengths="0,0.25,0.5,0.75,1.0", psnr_budgets="0.25,0.5,1.0", fr_iqa="", nr_iqa="", save_candidates_dir=None,
+    strengths="0,0.25,0.5,0.75,1.0", psnr_budgets="0.25,0.5,1.0", fr_iqa="", nr_iqa="",
+    save_candidates_dir=None, exclude_sources=None,
 ):
     if tile < 0 or tile_overlap < 0 or (tile and tile_overlap >= tile):
         raise ValueError("Expected tile=0 or 0 <= tile_overlap < tile")
@@ -157,7 +161,20 @@ def eval_paired(
             raise ValueError(f"Training or judge IQA is forbidden: {name}")
     if len(set(fr + nr)) != len(fr + nr) or "lpips" in nr:
         raise ValueError("Expected distinct IQA names and LPIPS only as a full-reference metric")
-    items = _manifest(Path(manifest))
+    items = list(_manifest(Path(manifest)))
+    excluded = {}
+    if exclude_sources:
+        srcs = [exclude_sources] if isinstance(exclude_sources, (str, Path)) else exclude_sources
+        for group in srcs:
+            for tok in str(group).split(","):
+                if tok.strip():
+                    excluded.update(collect_pixel_hashes(Path(tok.strip())))
+    for item in items:
+        item["input_sha256"] = image_pixel_sha256(Path(item["input_path"]))
+        item["gt_sha256"] = image_pixel_sha256(Path(item["gt_path"])) if item["gt_path"] else ""
+        for col in ("input_sha256", "gt_sha256"):
+            if item[col] and item[col] in excluded:
+                raise ValueError(f"Pixel overlap detected for {item['id']} ({col}) against {excluded[item[col]]}")
     paths = _named_paths(adapters) if adapters else {}
     dev = _resolve_device(device)
     prototypes = load_text_cache(Path(cache))["prototypes"]

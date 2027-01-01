@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,3 +285,37 @@ TASK_DEFAULT_MAX_SIDE: Dict[str, int] = {"backlit": 512, "dehazing": 512, "denoi
 
 def default_max_side_for_task(task: str) -> int:
     return TASK_DEFAULT_MAX_SIDE.get(task.lower().strip(), 0)
+
+
+def image_pixel_sha256(path: Path) -> str:
+    """SHA-256 of decoded RGB dimensions and pixel bytes (catches re-encoded or renamed copies)."""
+    with Image.open(path) as im:
+        rgb = im.convert("RGB")
+        return hashlib.sha256(f"{rgb.width}x{rgb.height}:".encode() + rgb.tobytes()).hexdigest()
+
+
+def collect_pixel_hashes(path: Path) -> Dict[str, str]:
+    """Collect decoded RGB pixel SHA-256 hashes from a CSV manifest, image directory, or image file."""
+    path = Path(path).resolve()
+    if not path.exists():
+        raise FileNotFoundError(path)
+    if path.is_dir():
+        return {
+            image_pixel_sha256(img): str(img.relative_to(path))
+            for img in sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+        }
+    if path.suffix.lower() in IMAGE_EXTS:
+        return {image_pixel_sha256(path): path.name}
+    hashes: Dict[str, str] = {}
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        cols = [c for c in ("input_path", "gt_path") if c in (reader.fieldnames or ())]
+        if not cols:
+            raise ValueError(f"No input_path/gt_path column in {path}")
+        for idx, row in enumerate(reader, start=2):
+            label = (row.get("id") or f"row{idx}").strip()
+            for col in cols:
+                raw = (row.get(col) or "").strip()
+                if raw:
+                    hashes.setdefault(image_pixel_sha256((path.parent / raw).resolve()), f"{path.name}:{label}:{col}")
+    return hashes

@@ -49,7 +49,7 @@ def check_cache(models, device, offline):
         ).to(dev)
         for name in model_names(models):
             metric = pyiqa.create_metric(name, device=dev).eval()
-            score = metric(dummy)
+            score = metric(dummy, dummy) if getattr(metric, "metric_mode", "NR") == "FR" else metric(dummy)
             score_t = torch.as_tensor(score)
             if not torch.isfinite(score_t).all():
                 raise ValueError(f"Nonfinite score: {name}")
