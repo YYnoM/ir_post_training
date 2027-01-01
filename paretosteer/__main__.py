@@ -171,6 +171,75 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--max-pairs-per-scene", type=int, default=2)
     score.add_argument("--no-unsafe-losers", dest="include_unsafe_losers", action="store_false")
     score.add_argument("--score-tie-eps", type=float, default=.05)
+
+    ra = sub.add_parser("route-audit", help="Audit AIO route manifest for leakage, cluster scenes, and optionally split")
+    ra.add_argument("--manifest", type=Path, required=True)
+    ra.add_argument("--out", type=Path, required=True)
+    ra.add_argument("--exclude-sources", nargs="+")
+    ra.add_argument("--no-near-dup-within", dest="near_dup_within", action="store_false")
+    ra.add_argument("--split-ratios", type=str, default="")
+    ra.add_argument("--seed", type=int, default=2026)
+    ra.add_argument("--no-fail-on-overlap", dest="fail_on_overlap", action="store_false")
+
+    rc = sub.add_parser("route-cache", help="Build atomic sharded feature/label cache strictly for train/dev splits")
+    rc.add_argument("--manifest", type=Path, required=True)
+    rc.add_argument("--cache", type=Path, required=True)
+    rc.add_argument("--adapters", nargs="+", required=True)
+    rc.add_argument("--out", type=Path, required=True)
+    rc.add_argument("--splits", default="train,dev")
+    rc.add_argument("--max-side", type=int, default=640)
+    rc.add_argument("--shard-size", type=int, default=250)
+    rc.add_argument("--lpips-mode", choices=("none", "pyiqa", "lpips"), default="none")
+    rc.add_argument("--exclude-sources", nargs="+")
+    rc.add_argument("--resume", action="store_true")
+    rc.add_argument("--device", default="cuda")
+
+    rt = sub.add_parser("train-router", help="Train 3-seed two-stage risk-aware router on train/dev cache")
+    rt.add_argument("--cache-dir", type=Path, required=True)
+    rt.add_argument("--out", type=Path, required=True)
+    rt.add_argument("--seeds", default="2026,2027,2028")
+    rt.add_argument("--pca-dim", type=int, default=32)
+    rt.add_argument("--epochs", type=int, default=60)
+    rt.add_argument("--batch-size", type=int, default=64)
+    rt.add_argument("--lr", type=float, default=1e-3)
+    rt.add_argument("--weight-decay", type=float, default=1e-2)
+    rt.add_argument("--dropout", type=float, default=0.1)
+    rt.add_argument("--device", default="cuda")
+
+    rcal = sub.add_parser("calibrate-router", help="Scene-level split conformal calibration on independent cal split")
+    rcal.add_argument("--manifest", type=Path, required=True)
+    rcal.add_argument("--cache", type=Path, required=True)
+    rcal.add_argument("--router-ckpt", type=Path, required=True)
+    rcal.add_argument("--adapters", nargs="+", required=True)
+    rcal.add_argument("--out", type=Path, required=True)
+    rcal.add_argument("--split", default="cal")
+    rcal.add_argument("--profiles", help="Defaults to all profiles supported by the checkpoint")
+    rcal.add_argument("--resume", action="store_true")
+    rcal.add_argument("--alpha-small", type=float, default=0.10)
+    rcal.add_argument("--alpha-cat", type=float, default=0.01)
+    rcal.add_argument("--delta-family", type=float, default=0.05)
+    rcal.add_argument("--max-side", type=int, default=640)
+    rcal.add_argument("--exclude-sources", nargs="+")
+    rcal.add_argument("--device", default="cuda")
+
+    rev = sub.add_parser("eval-router", help="Evaluate frozen calibrated router with scene-clustered bootstrap")
+    rev.add_argument("--manifest", type=Path, required=True)
+    rev.add_argument("--cache", type=Path, required=True)
+    rev.add_argument("--router-ckpt", type=Path, required=True)
+    rev.add_argument("--calibration", type=Path, required=True)
+    rev.add_argument("--adapters", nargs="+", required=True)
+    rev.add_argument("--out", type=Path, required=True)
+    rev.add_argument("--split", default="")
+    rev.add_argument("--resume", action="store_true")
+    rev.add_argument("--allow-pooled-fallback", action="store_true")
+    rev.add_argument("--allow-non-test", action="store_true")
+    rev.add_argument("--profiles", help="Defaults to all profiles calibrated in calibration.json")
+    rev.add_argument("--risk-modes", default="balanced,strict")
+    rev.add_argument("--max-side", type=int, default=640)
+    rev.add_argument("--lpips-mode", choices=("none", "pyiqa", "lpips"), default="none")
+    rev.add_argument("--n-boot", type=int, default=2000)
+    rev.add_argument("--exclude-sources", nargs="+")
+    rev.add_argument("--device", default="cuda")
     return p
 
 
@@ -228,6 +297,43 @@ def _parse_exclude_scenes(spec: str | None) -> tuple[str, ...]:
 def _validate_numbers(parser, args):
     import math
 
+    if args.cmd in ("route-audit", "route-cache", "train-router", "calibrate-router", "eval-router"):
+        from .route_cache import VIS_DIM
+        from .route_data import PREF_PROFILES, VALID_ROUTE_SPLITS
+        from .router import parse_choices
+
+        positive = ("shard_size", "pca_dim", "epochs", "batch_size", "lr", "n_boot")
+        for key in (*positive, "max_side", "weight_decay", "seed"):
+            value = getattr(args, key, 1)
+            if not math.isfinite(value) or value < 0 or (key in positive and value == 0):
+                parser.error(f"invalid --{key.replace('_', '-')}")
+        max_side = getattr(args, "max_side", 0)
+        if 0 < max_side < 16:
+            parser.error("--max-side must be 0 or >= 16")
+        if getattr(args, "pca_dim", 1) > VIS_DIM:
+            parser.error(f"--pca-dim must be <= {VIS_DIM}")
+        if not 0 <= getattr(args, "dropout", 0) < 1:
+            parser.error("--dropout must be in [0, 1)")
+        for key in ("alpha_small", "alpha_cat", "delta_family"):
+            if not 0 < getattr(args, key, 0.5) < 1:
+                parser.error(f"--{key.replace('_', '-')} must be in (0, 1)")
+        try:
+            if getattr(args, "split_ratios", ""):
+                ratios = [float(x) for x in args.split_ratios.split(",")]
+                if len(ratios) != 4 or not all(0 <= x <= 1 for x in ratios) or abs(sum(ratios) - 1) > 1e-6:
+                    parser.error("invalid --split-ratios")
+            if hasattr(args, "seeds"):
+                seed_vals = [int(x) for x in args.seeds.split(",")]
+                if len(set(seed_vals)) != len(seed_vals) or any(not 0 <= s < 2**64 - 1000 for s in seed_vals):
+                    parser.error("invalid --seeds")
+            for key, allowed in (("profiles", PREF_PROFILES), ("risk_modes", ("balanced", "strict")),
+                                 ("splits", VALID_ROUTE_SPLITS)):
+                if getattr(args, key, None) is not None:
+                    parse_choices(getattr(args, key), allowed, key)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return
+
     train = args.cmd.startswith("train-lora-")
     if args.cmd in ("gate-a-7b", "replay-ww-7b", "mine-candidates", "score-queue-7b", "eval-adapters"):
         for key, value in vars(args).items():
@@ -263,6 +369,31 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     _validate_numbers(parser, args)
+    if args.cmd in ("route-audit", "route-cache", "train-router", "calibrate-router", "eval-router"):
+        opts = {k: v for k, v in vars(args).items() if k != "cmd"}
+        if args.cmd == "route-audit":
+            from .route_data import audit_route_manifest
+
+            ratios = tuple(float(x) for x in opts.pop("split_ratios").split(",") if x.strip()) or None
+            res = audit_route_manifest(**opts, split_ratios=ratios)
+        elif args.cmd == "route-cache":
+            from .route_cache import build_route_cache
+
+            res = build_route_cache(**opts)
+        elif args.cmd == "train-router":
+            from .router import train_router
+
+            res = train_router(**opts)
+        elif args.cmd == "calibrate-router":
+            from .router import calibrate_router
+
+            res = calibrate_router(**opts)
+        else:
+            from .route_eval import eval_router
+
+            res = eval_router(**opts)
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return
     if args.cmd == "eval-paired":
         from .eval_paired import eval_paired
 
