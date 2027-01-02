@@ -33,7 +33,7 @@ def offline_guard():
 @torch.no_grad()
 def check_cache(models, device, offline):
     from contextlib import nullcontext
-    from .gates import _resolve_device
+    from .backbone import _resolve_device
 
     dev = _resolve_device(device)
     with offline_guard() if offline else nullcontext():

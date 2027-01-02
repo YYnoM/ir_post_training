@@ -17,8 +17,7 @@ import torch
 
 from paretosteer import route_cache, route_eval, router
 from paretosteer.__main__ import _validate_numbers, build_parser
-from paretosteer.backbone import INSTRUCTIR_ROOT, load_frozen_instructir
-from paretosteer.gates import load_text_cache
+from paretosteer.backbone import INSTRUCTIR_ROOT, load_frozen_instructir, load_text_cache
 from paretosteer.lora import LoRAInstructIR, compose_lora_backbone
 from paretosteer.route_cache import (
     CACHE_SCHEMA_VERSION,

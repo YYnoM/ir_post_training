@@ -8,10 +8,9 @@ from types import SimpleNamespace
 import torch
 from torch.nn import functional as F
 from . import losses
-from .backbone import load_frozen_instructir
+from .backbone import _resolve_device, load_frozen_instructir, load_text_cache
 from .check_pyiqa_cache import offline_guard
-from .data import default_max_side_for_task, load_image_tensor, load_manifest, scene_cluster_id
-from .gates import _atomic_write, _resolve_device, load_text_cache
+from .data import _atomic_write, default_max_side_for_task, load_image_tensor, load_manifest, scene_cluster_id
 from .lora import LoRAInstructIR
 
 PREF_LOSSES = ("rwr", "margin", "sc_dpo", "sc_dpo_win")

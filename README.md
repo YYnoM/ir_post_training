@@ -1,31 +1,20 @@
-# Safety-Constrained LoRA Post-Training for All-in-One Image Restoration
+# ParetoSteer: Safety-Constrained LoRA Post-Training & Risk-Aware Routing for All-in-One Image Restoration
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Official implementation skeleton for **GT-free, safety-constrained LoRA post-training** on top of a frozen all-in-one image restoration backbone ([InstructIR-7d](https://github.com/mv-lab/InstructIR)).
+Post-training, native-resolution ID/OOD evaluation, and split-conformal risk-aware routing built on top of a frozen all-in-one image restoration backbone ([InstructIR-7d](https://github.com/mv-lab/InstructIR)).
 
 ---
 
-## Overview
+## Core Components
 
-All-in-one image restoration models often leave perceptual quality and user preference alignment on the table when evaluated on unseen real-world degradations, while naive reward-driven post-training frequently hacks no-reference IQA/VLM judges via over-sharpening halos, luminance clipping, or upsampling checkerboard artifacts.
-
-This repository provides a modular, reproducible post-training framework built around four core components:
-
-1. **Zero-Initialized LoRA Adaptation (`LoRAInstructIR`)** — Injects rank-decomposed LoRA adapters into the `1x1` projections of `middle_blks`, `decoders`, and `dec_cond` inside a frozen `InstructIR-7d` backbone (~1.73% trainable parameters at `rank=8`), with exact identity at initialization, zero-overhead weight merging for Phase 1 inference, and built-in rank-wise preference gating (`PreferenceLoRAGate`) for Phase 2 continuous Pareto steering.
-2. **Safety v2.1 Artifact Barrier (`safety_penalty_v21`)** — Differentiable reference-anchored guardrails against structural drift (`C_struct`), local blotch/border/waxy artifacts (`C_loc`), edge ringing/halo overshoot (`C_halo`), highlight/shadow clipping, and detrended `2x2`/`4x4` periodic checkerboard artifacts (`C_checker`).
-3. **Two-Stage 7B Expert VLM Judge & Gate A-7B (`judge_7b.py`)** — Decoupled evaluation and preference labeling via `VisualQuality-R1-7B` (fast single-image pre-screening) and `Q-Insight` comparison head (bidirectional `AB`/`BA` swap-consistent pairwise adjudication), plus a leak-free `gate-a-7b` calibration suite over 9 synthetic traps and 5 benign edits.
-4. **Offline Pure-Neural Preference Optimization (`mine_pairs.py`, `losses.py`, `train_lora.py`)** — Mines strictly neural candidates (baseline `y0`, lightweight `LIQE` LoRA explorers, prompt neighbors, and inverse-aligned geometric TTA — zero synthetic sharpening teachers), filters winners through Safety v2.1, and trains with `RWR`, `Margin Ranking`, `SC-DPO`, or `SC-DPO + WinnerReg` (using smooth Charbonnier distance and per-task automatic `beta` calibration), alongside a single-GPU differentiable `LIQE_full` baseline.
-
-```text
-Frozen InstructIR-7d + Zero-Init LoRA (GPU 0)
-   ├── Stage 0: Lightweight Differentiable LIQE Explorers  --> train-lora-light
-   ├── Stage 1: Pure-Neural Candidate Mining + Safety v2.1 --> mine-candidates
-   ├── Stage 2: 7B Expert VLM Scoring (GPU 1, Isolated Env)--> score-queue-7b
-   └── Stage 3: Safety-Constrained Preference Optimization --> train-lora-pref (RWR / SC-DPO+WinnerReg)
-```
+1. **Zero-Initialized LoRA & Composition (`lora.py`)** — Injects rank-decomposed LoRA adapters into `1x1` projections of `middle_blks`, `decoders`, and `dec_cond` inside a frozen `InstructIR-7d` backbone (~1.73% trainable parameters at `rank=8`), with exact zero-init identity, multi-rank linear `ΔW` composition (`compose_lora_backbone`), and rank-wise preference gating (`PreferenceLoRAGate`).
+2. **Safety v2.1 Barrier & Closed-Form PSNR Cap (`metrics.py`)** — Differentiable reference-anchored guardrails (`C_struct`, `C_loc`, `C_halo`, `C_clip`, `C_oob`, `C_checker`, `C_photo`) plus exact per-image closed-form strength cap `exact_psnr_strength_cap(y0, y_cand, gt, delta_db)`.
+3. **LoRA Post-Training (`losses.py`, `train_lora.py`)** — Supports 4-axis physical / LIQE exploration (`train-lora-light`: `liqe`, `clean`, `contrast`, `dehaze_vivid`, `shadow_lift`) and offline safety-constrained preference optimization (`train-lora-pref`: `rwr`, `margin`, `sc_dpo`, `sc_dpo_win`).
+4. **Native-Resolution ID/OOD Evaluation (`eval_paired.py`, `eval_adapters.py`)** — Sweeps continuous interpolation strengths `s ∈ [0, 1]` on native-resolution paired/unpaired benchmarks (with optional overlap-tile inference, RGB/Y-channel PSNR & SSIM, exact `s_max`, Safety v2.1, pixel-SHA256 anti-leakage checks, and candidate export).
+5. **Risk-Aware Two-Stage Routing & Split Conformal Calibration (`route_data.py`, `route_cache.py`, `router.py`, `route_eval.py`)** — Anti-leakage dataset auditing (pixel-SHA256 + D4 pHash near-duplicate clustering), atomic sharded feature/label caching, 3-seed two-stage routing, scene-level split conformal calibration, and scene-clustered bootstrap evaluation.
 
 ---
 
@@ -37,25 +26,23 @@ ir_post_training/
 ├── paretosteer/
 │   ├── __init__.py                 # Public API exports
 │   ├── __main__.py                 # Unified CLI (`python -m paretosteer ...`)
-│   ├── lora.py                     # Zero-init LoRA & preference-conditioned gating
-│   ├── losses.py                   # Charbonnier RWR, Margin, SC-DPO (+WinnerReg), LIQE hinge
-│   ├── train_lora.py               # Lightweight differentiable & offline preference trainers
-│   ├── metrics.py                  # Safety v2 / v2.1 barriers & restoration metrics
-│   ├── judge_7b.py                 # 7B expert VLM judges, Gate A-7B & offline queue scorer
-│   ├── mine_pairs.py               # Pure-neural candidate mining & Safety v2.1 filtering
-│   ├── backbone.py                 # Frozen InstructIR loader, text SVD basis & steering utils
-│   ├── data.py                     # Leak-free input-only manifest loader & split guards
-│   ├── pixels.py                   # Differentiable color/luminance & image operators
-│   ├── judge.py                    # Input-fixed ROI bank & pairwise judge utilities
-│   ├── gates.py                    # Calibration gates & benign edit suite
-│   ├── diagnostic_b0.py            # Pre-training action-space & IQA diagnostic suite
+│   ├── backbone.py                 # Frozen InstructIR loader, device & text cache utilities
+│   ├── data.py                     # Manifest loader, pixel-SHA256 anti-leakage & atomic I/O
+│   ├── pixels.py                   # Differentiable luminance, blur, MAD & ROI utilities
+│   ├── metrics.py                  # Safety v2 / v2.1 barriers, PSNR/SSIM & exact s_max cap
+│   ├── lora.py                     # Zero-init LoRA, preference gate & multi-adapter composition
+│   ├── losses.py                   # Physical objectives & Charbonnier RWR / Margin / SC-DPO losses
+│   ├── train_lora.py               # Light-objective & offline preference LoRA trainers
 │   ├── check_pyiqa_cache.py        # Offline pyiqa weight cache verification
-│   └── test_paretosteer.py         # Unit & CPU end-to-end integration test suite (32 tests)
-├── scripts/
-│   ├── run_gate_a_7b.sh            # Dual-GPU Gate A-7B judge calibration runner
-│   └── run_posttrain_phase1.sh     # Dual-GPU Phase 1 LoRA post-training pipeline
-├── requirements.txt                # Core training & evaluation dependencies
-├── requirements_vlm.txt            # Isolated 7B VLM judge dependencies (transformers <5)
+│   ├── eval_adapters.py            # Unpaired adapter evaluation, contact sheet & blind HTML audit
+│   ├── eval_paired.py              # Native-resolution paired/unpaired ID & OOD evaluation
+│   ├── route_data.py               # Anti-leakage route manifest auditing & scene-clustered splits
+│   ├── route_cache.py              # Atomic sharded feature/label cache for frozen experts
+│   ├── router.py                   # 3-seed two-stage router training & FP64 conformal calibration
+│   ├── route_eval.py               # Frozen calibrated router evaluation & bootstrap CIs
+│   ├── test_paretosteer.py         # Core LoRA, safety, training & paired-eval unit tests
+│   └── test_router.py              # Routing, anti-leakage, caching & calibration unit tests
+├── requirements.txt                # Core dependencies
 ├── pyproject.toml                  # Package & linter configuration
 └── LICENSE                         # MIT License
 ```
@@ -64,106 +51,47 @@ ir_post_training/
 
 ## Installation
 
-### 1. Clone with the InstructIR Submodule
-
 ```bash
 git clone --recursive https://github.com/YYnoM/ir_post_training.git
 cd ir_post_training
-```
 
-### 2. Core Training Environment
-
-Install CUDA-matched `torch` and `torchvision` first, then install core requirements:
-
-```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# Install CUDA-matched torch and torchvision first, then:
 pip install -r requirements.txt
-# Optional: for lightweight differentiable LIQE training / IQA diagnostics
+# Optional: for offline FR/NR IQA metrics (LPIPS, DISTS, MUSIQ, MANIQA, TOPIQ)
 pip install pyiqa
 ```
 
-### 3. Isolated 7B VLM Judge Environment (Recommended for Dual-GPU Runs)
-
-Because `pyiqa` may upgrade `transformers` past `<5`, keep the 7B VLM judge in a separate virtual environment:
+Place `InstructIR-7d` weights (`im_instructir-7d.pt`, `lm_instructir-7d.pt`) under `InstructIR/models/` following upstream [InstructIR](https://github.com/mv-lab/InstructIR), then build the text prompt cache:
 
 ```bash
-python -m venv .venv-vlm
-.venv-vlm/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-.venv-vlm/bin/pip install -r requirements_vlm.txt
-```
-
-### 4. Pretrained Weights & Data Preparation
-
-1. Place `InstructIR-7d` weights (`im_instructir-7d.pt`, `lm_instructir-7d.pt`) under `InstructIR/models/` following the upstream [InstructIR](https://github.com/mv-lab/InstructIR) instructions.
-2. Build an input-only degradation manifest (with automatic benchmark-name leakage protection) and precompute the prompt embedding cache:
-
-```bash
-python -m paretosteer prepare /path/to/degraded_images data/dev_manifest.csv --per-task 32
 python -m paretosteer text --encoder TaylorAI/bge-micro-v2 --cache runs/text_v2.pt
 ```
-
-3. For 7B VLM preference labeling, download the required Hugging Face checkpoints locally:
-   - `TianheWu/VisualQuality-R1-7B`
-   - `ByteDance/Q-Insight` (`comparison/*` subfolder only)
 
 ---
 
 ## Quickstart
 
-### Run the Unit & End-to-End Test Suite (CPU-Friendly)
+### Run All Unit Tests
 
 ```bash
-python -m unittest paretosteer.test_paretosteer -v
+python -m unittest discover -s paretosteer -p "test_*.py" -v
 ```
 
-### Step 1: Gate A-7B Judge Calibration
+### Core CLI Workflows
 
 ```bash
-BACKENDS=visualquality_r1,q_insight_cmp \
-VQ_R1_MODEL=/path/to/VisualQuality-R1-7B \
-Q_INSIGHT_MODEL=/path/to/Q-Insight \
-bash scripts/run_gate_a_7b.sh
+# 1. Train LoRA adapters (physical axes or offline preference pairs)
+python -m paretosteer train-lora-light --manifest data/dev_manifest.csv --cache runs/text_v2.pt --objective clean --out runs/clean
+python -m paretosteer train-lora-pref  --manifest runs/pairs.jsonl --cache runs/text_v2.pt --loss-type sc_dpo_win --out runs/sc_dpo_win
+
+# 2. Native-resolution paired ID/OOD evaluation with strength sweep & exact PSNR budgets
+python -m paretosteer eval-paired --manifest data/paired_eval.csv --cache runs/text_v2.pt \
+  --adapters clean=runs/clean/adapter_final.pt --strengths 0,0.25,0.5,0.75,1.0 --out runs/eval_paired
+
+# 3. Audited dataset -> feature cache -> 3-seed router -> conformal calibration -> frozen eval
+python -m paretosteer route-audit      --manifest data/route_raw.csv --out runs/route_audit --split-ratios 0.6,0.1,0.15,0.15
+python -m paretosteer route-cache      --manifest runs/route_audit/route_manifest.csv --cache runs/text_v2.pt --adapters ... --out runs/route_cache
+python -m paretosteer train-router     --cache-dir runs/route_cache --out runs/router_ckpt
+python -m paretosteer calibrate-router --manifest runs/route_audit/route_manifest.csv --cache runs/text_v2.pt --router-ckpt runs/router_ckpt/router.pt --adapters ... --out runs/router_cal
+python -m paretosteer eval-router      --manifest runs/route_audit/route_manifest.csv --cache runs/text_v2.pt --router-ckpt runs/router_ckpt/router.pt --calibration runs/router_cal/calibration.json --adapters ... --out runs/router_eval
 ```
-
-### Step 2: Phase 1 LoRA Post-Training Pipeline
-
-```bash
-# Quick dual-GPU smoke test
-LIGHT_STEPS=10 PREF_STEPS=10 LIMIT=4 REQUIRE_YIELD_GATE=0 \
-VQ_R1_MODEL=/path/to/VisualQuality-R1-7B \
-Q_INSIGHT_MODEL=/path/to/Q-Insight \
-bash scripts/run_posttrain_phase1.sh
-
-# Full Phase 1 run (RWR vs. SC-DPO + WinnerReg on identical mined pairs)
-VQ_R1_MODEL=/path/to/VisualQuality-R1-7B \
-Q_INSIGHT_MODEL=/path/to/Q-Insight \
-bash scripts/run_posttrain_phase1.sh
-```
-
-### Individual CLI Subcommands
-
-```bash
-python -m paretosteer train-lora-light --manifest data/dev_manifest.csv --cache runs/text_v2.pt --out runs/light
-python -m paretosteer mine-candidates  --manifest data/dev_manifest.csv --cache runs/text_v2.pt --out runs/mine --adapters runs/light/adapter_final.pt
-python -m paretosteer score-queue-7b   --queue runs/mine/candidate_queue.jsonl --out runs/score
-python -m paretosteer train-lora-pref  --manifest runs/score/pairs.jsonl --cache runs/text_v2.pt --loss-type sc_dpo_win --out runs/sc_dpo_win
-```
-
----
-
-## Citation
-
-If you find this codebase useful for your research, please consider citing:
-
-```bibtex
-@misc{ir_post_training_2026,
-  title  = {Safety-Constrained LoRA Post-Training for All-in-One Image Restoration},
-  author = {YYnoM},
-  year   = {2026},
-  url    = {https://github.com/YYnoM/ir_post_training}
-}
-```
-
-## Acknowledgements
-
-This codebase builds upon [InstructIR](https://github.com/mv-lab/InstructIR), [VisualQuality-R1](https://huggingface.co/TianheWu/VisualQuality-R1-7B), [Q-Insight](https://huggingface.co/ByteDance/Q-Insight), and [Qwen2.5-VL](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct).

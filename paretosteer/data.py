@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -319,3 +320,18 @@ def collect_pixel_hashes(path: Path) -> Dict[str, str]:
                 if raw:
                     hashes.setdefault(image_pixel_sha256((path.parent / raw).resolve()), f"{path.name}:{label}:{col}")
     return hashes
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf8")
+    tmp.replace(path)
+
+
+def write_rows(path: Path, rows) -> None:
+    _atomic_write(path, "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows))
+
+
+def write_report(path: Path, report):
+    _atomic_write(path, json.dumps(report, allow_nan=False, indent=2))
+    return report

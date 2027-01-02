@@ -17,6 +17,3 @@ include = ["paretosteer*"]
 line-length = 120
 target-version = "py310"
 exclude = ["InstructIR"]
-
-[tool.ruff.lint.per-file-ignores]
-"verifications/**/*.py" = ["E402"]

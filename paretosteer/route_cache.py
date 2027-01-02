@@ -9,11 +9,10 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from .backbone import assets_sha256, load_frozen_instructir
+from .backbone import _resolve_device, assets_sha256, load_frozen_instructir, load_text_cache
 from .check_pyiqa_cache import offline_guard
 from .data import load_image_tensor
 from .eval_adapters import _named_paths, _offline_metrics
-from .gates import _resolve_device, load_text_cache
 from .lora import compose_lora_backbone
 from .metrics import exact_psnr_strength_cap, psnr_batch, safety_penalty_v21, ssim_batch
 from .pixels import _hh1_mad, rgb_to_luma

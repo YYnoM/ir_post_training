@@ -1,6 +1,8 @@
 """Evaluate named LoRA adapters on identical crops against the frozen InstructIR output."""
 
+import base64
 import html
+import io
 from pathlib import Path
 import random
 from statistics import fmean
@@ -10,15 +12,48 @@ from PIL import Image, ImageDraw
 import torch
 from torch.nn import functional as F
 
+from .backbone import _resolve_device, load_frozen_instructir, load_text_cache
 from .check_pyiqa_cache import model_names, offline_guard
-from .data import VALID_SPLITS, load_manifest, scene_cluster_id, stratified_select, tensor_to_pil
-from .gates import _atomic_write, _pil_to_data_uri, _resolve_device
-from .judge import compute_input_fixed_roi_bank
+from .data import (
+    VALID_SPLITS,
+    _atomic_write,
+    default_max_side_for_task,
+    load_image_tensor,
+    load_manifest,
+    scene_cluster_id,
+    stratified_select,
+    tensor_to_pil,
+    write_report,
+    write_rows,
+)
+from .lora import LoRAInstructIR
 from .metrics import psnr_batch, safety_penalty_v21, ssim_batch
-from .mine_pairs import model_inputs, write_report, write_rows
-from .pixels import _hh1_mad, rgb_to_luma
+from .pixels import _hh1_mad, compute_input_fixed_roi_bank, rgb_to_luma
 
 _FAIL_KEYS = ("fail_clip", "fail_oob", "fail_struct", "fail_loc", "fail_halo", "fail_checker", "fail_bleach", "fail_graywash")
+
+
+def _pil_to_data_uri(im: Image.Image) -> str:
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def model_inputs(items, cache, device, crop_size, adapters):
+    dev = _resolve_device(device)
+    text = load_text_cache(Path(cache))
+    base = load_frozen_instructir(dev)
+    models = []
+    for path in adapters:
+        cfg = torch.load(path, map_location="cpu", weights_only=True)["config"]
+        model = LoRAInstructIR(base, **{k: v for k, v in cfg.items() if k != "assets_sha256"})
+        model.load_adapter(path)
+        models.append(model.eval())
+    for item in items:
+        x = load_image_tensor(item.input_path, crop_size, default_max_side_for_task(item.task), dev)
+        proto = text["prototypes"][item.prompt_key].reshape(1, -1).to(dev)
+        y0 = base(x, proto).clamp(0, 1)
+        yield item, x, y0, base, models, proto, text.get("vectors", {}).get(item.prompt_key)
 
 
 def _named_paths(adapters):

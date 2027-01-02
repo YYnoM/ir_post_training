@@ -12,9 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .backbone import load_frozen_instructir
+from .backbone import _resolve_device, load_frozen_instructir, load_text_cache
 from .data import load_image_tensor
-from .gates import _resolve_device, load_text_cache
 from .metrics import psnr_batch, safety_penalty_v21
 from .route_cache import (
     PHYS_DIM,

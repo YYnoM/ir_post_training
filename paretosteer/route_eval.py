@@ -11,9 +11,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-from .backbone import load_frozen_instructir
+from .backbone import _resolve_device, load_frozen_instructir, load_text_cache
 from .data import load_image_tensor
-from .gates import _resolve_device, load_text_cache
 from .metrics import psnr_batch, safety_penalty_v21, ssim_batch
 from .route_cache import (
     base_forward_with_features,

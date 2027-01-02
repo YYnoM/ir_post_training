@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import List, Tuple
 
 import torch
 import torch.nn.functional as F
-
-D_PIXEL_MIN = 3
-D_PIXEL_PLUS = 11
 
 _KR = 0.2126
 _KG = 0.7152
@@ -17,302 +14,57 @@ def rgb_to_luma(rgb: torch.Tensor) -> torch.Tensor:
     return _KR * rgb[:, 0:1] + _KG * rgb[:, 1:2] + _KB * rgb[:, 2:3]
 
 
-def rgb_to_ycbcr(rgb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    y = rgb_to_luma(rgb)
-    r, b = rgb[:, 0:1], rgb[:, 2:3]
-    cb = (b - y) / (2.0 * (1.0 - _KB))
-    cr = (r - y) / (2.0 * (1.0 - _KR))
-    return y, cb, cr
-
-
-def ycbcr_to_rgb(y: torch.Tensor, cb: torch.Tensor, cr: torch.Tensor) -> torch.Tensor:
-    r = y + 2.0 * (1.0 - _KR) * cr
-    b = y + 2.0 * (1.0 - _KB) * cb
-    g = (y - _KR * r - _KB * b) / _KG
-    return torch.cat([r, g, b], dim=1)
-
-
-def _luma_grad(y):
+def _luma_grad(y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     gx = F.pad(y.diff(dim=-1), (0, 1, 0, 0), mode="replicate") if y.shape[-1] > 1 else torch.zeros_like(y)
     gy = F.pad(y.diff(dim=-2), (0, 0, 0, 1), mode="replicate") if y.shape[-2] > 1 else torch.zeros_like(y)
     return gx, gy
 
 
-def _hh1_mad(y):
+def _hh1_mad(y: torch.Tensor) -> torch.Tensor:
     h, w = y.shape[-2:]
     if min(h, w) < 2:
         return y.new_zeros(y.size(0))
-    y = y[:, :h // 2 * 2, :w // 2 * 2]
+    y = y[:, : h // 2 * 2, : w // 2 * 2]
     hh = 0.5 * (y[:, ::2, ::2] - y[:, ::2, 1::2] - y[:, 1::2, ::2] + y[:, 1::2, 1::2])
     return hh.abs().flatten(1).median(dim=1).values / 0.6745
-
-
-def _box_mean(x: torch.Tensor, radius: int) -> torch.Tensor:
-    k = 2 * radius + 1
-    pad = F.pad(x, (radius, radius, radius, radius), mode="replicate")
-    return F.avg_pool2d(pad, kernel_size=k, stride=1)
-
-
-def guided_filter_gray(guide: torch.Tensor, src: torch.Tensor, radius: int = 16, eps: float = 0.01) -> torch.Tensor:
-    mean_I = _box_mean(guide, radius)
-    mean_p = _box_mean(src, radius)
-    corr_I = _box_mean(guide * guide, radius)
-    corr_Ip = _box_mean(guide * src, radius)
-    var_I = (corr_I - mean_I * mean_I).clamp_min(0.0)
-    cov_Ip = corr_Ip - mean_I * mean_p
-    a = cov_Ip / (var_I + eps)
-    b = mean_p - a * mean_I
-    mean_a = _box_mean(a, radius)
-    mean_b = _box_mean(b, radius)
-    return mean_a * guide + mean_b
 
 
 def _gaussian_blur(x: torch.Tensor, sigma: float, radius: int) -> torch.Tensor:
     coords = torch.arange(-radius, radius + 1, device=x.device, dtype=x.dtype)
     k1 = torch.exp(-0.5 * (coords / sigma).square())
     k1 = k1 / k1.sum()
-    C = x.shape[1]
-    kh = k1.view(1, 1, 1, -1).expand(C, 1, 1, -1)
-    kv = k1.view(1, 1, -1, 1).expand(C, 1, -1, 1)
-    out = F.conv2d(F.pad(x, (radius, radius, 0, 0), mode="replicate"), kh, groups=C)
-    out = F.conv2d(F.pad(out, (0, 0, radius, radius), mode="replicate"), kv, groups=C)
-    return out
+    c = x.shape[1]
+    kh = k1.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    kv = k1.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    out = F.conv2d(F.pad(x, (radius, radius, 0, 0), mode="replicate"), kh, groups=c)
+    return F.conv2d(F.pad(out, (0, 0, radius, radius), mode="replicate"), kv, groups=c)
 
 
-def _gamma(y: torch.Tensor, gamma: float | torch.Tensor) -> torch.Tensor:
-    pos = y > 0
-    safe = torch.where(pos, y, torch.ones_like(y))
-    return torch.where(pos, safe.pow(gamma), torch.zeros_like(y))
-
-
-def _action_params(y0, action, dim):
-    B = y0.shape[0]
-    if action.ndim == 1:
-        action = action.unsqueeze(0).expand(B, -1)
-    if action.shape != (B, dim):
-        raise ValueError(f"Expected action shape ({B}, {dim}), got {tuple(action.shape)}")
-    if not action.requires_grad and bool((action == 0).all().item()):
-        return None
-    return action.float()[:, :, None, None, None].unbind(1)
-
-
-def apply_pixel_only_3(
-    y0: torch.Tensor,
-    action: torch.Tensor,
-    c_exp: float = 0.65,
-    c_sat: float = 0.45,
-    c_det: float = 0.60,
-    *,
-    clamp: bool = True,
-) -> torch.Tensor:
-    params = _action_params(y0, action, D_PIXEL_MIN)
-    if params is None:
-        return y0
-    a0, a1, a2 = params
-    y0_c = y0.float().clamp(0.0, 1.0)
-    y, cb, cr = rgb_to_ycbcr(y0_c)
-    gamma = torch.pow(2.0, -c_exp * a0)
-    y_tone = _gamma(y, gamma)
-
-    base = guided_filter_gray(y_tone, y_tone, radius=8, eps=0.01)
-    y_out = (y_tone + c_det * a2 * (y_tone - base)).clamp(0.0, 1.0)
-
-    sat_scale = 1.0 + c_sat * a1
-    out = ycbcr_to_rgb(y_out, cb * sat_scale, cr * sat_scale)
-    if clamp:
-        out = out.clamp(0.0, 1.0)
-
-    return out.to(y0.dtype)
-
-
-def apply_pixel_only_plus_11(
+def compute_input_fixed_roi_bank(
     x: torch.Tensor,
     y0: torch.Tensor,
-    action: torch.Tensor,
-    *,
-    clamp: bool = True,
-) -> torch.Tensor:
-    a = _action_params(y0, action, D_PIXEL_PLUS)
-    if a is None:
-        return y0
-    x_c = x.float().clamp(0.0, 1.0)
-    y0_c = y0.float().clamp(0.0, 1.0)
+    roi_size: int = 84,
+) -> List[Tuple[int, int, int, int]]:
+    _, _, H, W = x.shape
+    ch = max(1, min(roi_size, H // 2 if H >= 64 else H))
+    cw = max(1, min(roi_size, W // 2 if W >= 64 else W))
 
-    y_luma0 = rgb_to_luma(y0_c)
-    gx, gy = _luma_grad(y_luma0)
-    gmag = torch.sqrt(gx * gx + gy * gy + 1e-8)
-    g_norm = gmag / (gmag.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-4) + 1e-4)
-    g_norm = g_norm.clamp(0.0, 2.0) / 2.0
+    def best_box(score_map: torch.Tensor) -> Tuple[int, int, int, int]:
+        if H == ch and W == cw:
+            return (0, 0, W, H)
+        pooled = F.avg_pool2d(score_map, kernel_size=(ch, cw), stride=1)
+        flat_idx = int(pooled.reshape(-1).argmax().item())
+        pw = pooled.shape[-1]
+        ty = flat_idx // pw
+        tx = flat_idx % pw
+        return (tx, ty, tx + cw, ty + ch)
 
-    w_blend = (1.0 + 0.45 * a[0] + 0.35 * a[1] * g_norm).clamp(0.0, 1.35)
-    rgb = (y0_c + (w_blend - 1.0) * (y0_c - x_c)).clamp(0.0, 1.0)
+    xc = x.float().clamp(0.0, 1.0)
+    y0c = y0.float().clamp(0.0, 1.0)
 
-    y, cb, cr = rgb_to_ycbcr(rgb)
-    y_t = _gamma(y, torch.pow(2.0, -0.60 * a[3]))
-    y_t = y_t + 0.25 * a[2] * (1.0 - y_t).square() * y_t + 0.25 * a[4] * y_t.square() * (1.0 - y_t)
-    y_t = y_t.clamp(0.0, 1.0)
-
-    b_fine = _gaussian_blur(y_t, sigma=1.0, radius=2)
-    b_mid = _gaussian_blur(y_t, sigma=3.0, radius=6)
-    b_coarse = _gaussian_blur(y_t, sigma=8.0, radius=16)
-    d_fine = y_t - b_fine
-    d_mid = b_fine - b_mid
-    d_coarse = b_mid - b_coarse
-    gf_base = guided_filter_gray(y_t, y_t, radius=12, eps=0.02)
-    d_local = torch.tanh(4.0 * (y_t - gf_base))
-    y_out = (
-        y_t
-        + 0.40 * a[5] * d_local
-        + 0.55 * a[6] * d_fine
-        + 0.45 * a[7] * d_mid
-        + 0.35 * a[8] * d_coarse
-    ).clamp(0.0, 1.0)
-
-    sat_s = 1.0 + 0.45 * a[9]
-    cb_out = cb * sat_s - 0.08 * a[10]
-    cr_out = cr * sat_s + 0.08 * a[10]
-    out = ycbcr_to_rgb(y_out, cb_out, cr_out)
-    if clamp:
-        out = out.clamp(0.0, 1.0)
-
-    return out.to(y0.dtype)
-
-
-def _laplacian_pyramid_fusion(
-    images: List[torch.Tensor],
-    weights: List[torch.Tensor],
-    levels: int = 5,
-    *,
-    clamp: bool = True,
-) -> torch.Tensor:
-    min_side = min(images[0].shape[-2], images[0].shape[-1])
-    max_levels = max(1, int(torch.floor(torch.log2(torch.tensor(float(min_side)))).item()) - 1)
-    L = min(levels, max_levels)
-
-    def pyr_down(t: torch.Tensor) -> torch.Tensor:
-        blur = _gaussian_blur(t, sigma=1.0, radius=2)
-        return F.interpolate(blur, scale_factor=0.5, mode="bilinear", align_corners=False, recompute_scale_factor=False)
-
-    def pyr_up(t: torch.Tensor, target_hw: Tuple[int, int]) -> torch.Tensor:
-        up = F.interpolate(t, size=target_hw, mode="bilinear", align_corners=False)
-        return _gaussian_blur(up, sigma=1.0, radius=2)
-
-    gauss_w: List[List[torch.Tensor]] = []
-    lap_img: List[List[torch.Tensor]] = []
-    for img, w in zip(images, weights, strict=True):
-        gw = [w]
-        gi = [img]
-        for _ in range(L - 1):
-            gw.append(pyr_down(gw[-1]))
-            gi.append(pyr_down(gi[-1]))
-        li = [cur - pyr_up(nxt, cur.shape[-2:]) for cur, nxt in zip(gi, gi[1:])]
-        gauss_w.append(gw)
-        lap_img.append([*li, gi[-1]])
-
-    fused_pyr = [sum(w[lvl] * lap[lvl] for w, lap in zip(gauss_w, lap_img, strict=True)) for lvl in range(L)]
-    out = fused_pyr[-1]
-    for lvl in range(L - 2, -1, -1):
-        out = pyr_up(out, fused_pyr[lvl].shape[-2:]) + fused_pyr[lvl]
-    return out.clamp(0.0, 1.0) if clamp else out
-
-
-@torch.no_grad()
-def mertens_single_image_fusion(
-    y0: torch.Tensor,
-    gammas: Sequence[float] = (0.50, 0.75, 1.00, 1.50, 2.00),
-    mu_e: float = 0.50,
-    sigma_e: float = 0.20,
-    w_c: float = 1.0,
-    w_s: float = 1.0,
-    w_e: float = 1.0,
-    levels: int = 5,
-    *,
-    clamp: bool = True,
-) -> torch.Tensor:
-    y0_c = y0.float().clamp(0.0, 1.0)
-    lap_k = torch.tensor(
-        [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
-        device=y0.device,
-        dtype=torch.float32,
-    ).view(1, 1, 3, 3)
-
-    imgs: List[torch.Tensor] = []
-    raw_w: List[torch.Tensor] = []
-    for g in gammas:
-        ik = _gamma(y0_c, g).clamp(0.0, 1.0)
-        imgs.append(ik)
-        yk = rgb_to_luma(ik)
-        c_k = F.conv2d(F.pad(yk, (1, 1, 1, 1), mode="replicate"), lap_k).abs()
-        s_k = ik.std(dim=1, keepdim=True, unbiased=False)
-        e_k = torch.exp(-0.5 * ((ik - mu_e) / sigma_e).square()).prod(dim=1, keepdim=True)
-        wk = (c_k.clamp_min(1e-6) ** w_c) * (s_k.clamp_min(1e-6) ** w_s) * (e_k.clamp_min(1e-6) ** w_e) + 1e-6
-        raw_w.append(wk)
-
-    w_sum = sum(raw_w).clamp_min(1e-8)
-    norm_w = [w / w_sum for w in raw_w]
-    return _laplacian_pyramid_fusion(imgs, norm_w, levels=levels, clamp=clamp).to(y0.dtype)
-
-
-@torch.no_grad()
-def classical_b1_candidates(
-    x: torch.Tensor,
-    y0: torch.Tensor,
-    n_samples: int = 64,
-    seed: int = 42,
-) -> List[Dict[str, object]]:
-    rng = torch.Generator(device="cpu").manual_seed(seed)
-    x_c = x.float().clamp(0.0, 1.0)
-    y0_c = y0.float().clamp(0.0, 1.0)
-
-    cands: List[Dict[str, object]] = [{"name": "b1_zero", "image": y0, "raw_image": y0}]
-    def uniform(low, high):
-        return torch.empty(1).uniform_(low, high, generator=rng).item()
-
-    def append(name, raw):
-        cands.append({"name": name, "image": raw.clamp(0.0, 1.0), "raw_image": raw})
-
-    rem = max(0, n_samples - 1)
-    n_blend = rem // 4
-    n_gf = rem // 4
-    n_ycc = rem // 4
-    n_mertens = rem - n_blend - n_gf - n_ycc
-
-    y_luma, cby, cry = rgb_to_ycbcr(y0_c)
-    gx, gy = _luma_grad(y_luma)
-    gn = torch.sqrt(gx * gx + gy * gy + 1e-8)
-    gn = (gn / (gn.mean(dim=(-2, -1), keepdim=True) + 1e-4)).clamp(0.0, 2.0) / 2.0
-    for i in range(n_blend):
-        a0 = uniform(0.3, 1.25)
-        a1 = uniform(-0.35, 0.35)
-        w = (a0 + a1 * gn).clamp(0.0, 1.35)
-        raw = x_c + w * (y0_c - x_c)
-        append(f"b1_blend_{i}", raw)
-
-    base_y0 = guided_filter_gray(y_luma, y0_c, radius=16, eps=0.01)
-    base_x = guided_filter_gray(y_luma, x_c, radius=16, eps=0.01)
-    det_y0 = y0_c - base_y0
-    det_x = x_c - base_x
-    for i in range(n_gf):
-        ab = uniform(0.4, 1.15)
-        ad = uniform(0.5, 1.45)
-        bd = uniform(-0.2, 0.45)
-        raw = ab * base_y0 + (1.0 - ab) * base_x + ad * det_y0 + bd * det_x
-        append(f"b1_gf_{i}", raw)
-
-    _, cbx, crx = rgb_to_ycbcr(x_c)
-    for i in range(n_ycc):
-        gm = uniform(0.65, 1.55)
-        cs = uniform(0.70, 1.35)
-        cmix = uniform(0.0, 1.0)
-        y_m = torch.pow(y_luma.clamp(0.0, 1.0), gm)
-        cb_m = (cmix * cbx + (1.0 - cmix) * cby) * cs
-        cr_m = (cmix * crx + (1.0 - cmix) * cry) * cs
-        append(f"b1_ycc_{i}", ycbcr_to_rgb(y_m, cb_m, cr_m))
-
-    for i in range(n_mertens):
-        mu_e = uniform(0.30, 0.70)
-        wc, ws, we = (uniform(0.2, 1.8) for _ in range(3))
-        raw = mertens_single_image_fusion(y0_c, mu_e=mu_e, w_c=wc, w_s=ws, w_e=we, clamp=False)
-        append(f"b1_mertens_{i}", raw)
-
-    return cands
+    b_res = best_box((y0c - xc).abs().mean(dim=1, keepdim=True))
+    yx = rgb_to_luma(xc)
+    b_dark = best_box((1.0 - yx) * (yx > 0.015).float())
+    gx, gy = _luma_grad(rgb_to_luma(y0c))
+    b_tex = best_box(gx.abs() + gy.abs())
+    return [b_res, b_dark, b_tex]

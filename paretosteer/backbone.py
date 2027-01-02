@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-from .pixels import _hh1_mad, rgb_to_luma
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,12 +16,7 @@ INSTRUCTIR_ROOT = REPO_ROOT / "InstructIR"
 
 ID_TASKS: Tuple[str, ...] = ("denoising", "deblurring", "deraining", "dehazing", "lol")
 ALL_PROMPT_KEYS: Tuple[str, ...] = (*ID_TASKS, "enhancement", "sr", "ambiguous")
-
-D_RES = 4
-D_HF = 4
-D_SHARED = D_RES + D_HF
 D_EXT = 3
-D_INTERNAL = D_SHARED + D_EXT
 
 UPSTREAM_ASSET_FILES: Tuple[str, ...] = (
     "configs/eval5d.yml",
@@ -223,225 +215,25 @@ def build_text_cache(
     return dest
 
 
-def spherical_steer(e: torch.Tensor, a_txt: torch.Tensor, V: torch.Tensor, r_max: float = 0.6) -> torch.Tensor:
-    orig_dtype = e.dtype
-    with torch.amp.autocast(device_type=e.device.type, enabled=False):
-        e_f = e.float()
-        a_f = a_txt.float()
-        V_f = V.float().to(device=e.device)
-
-        u_vec = a_f @ V_f.T
-        v = u_vec - (u_vec * e_f).sum(dim=-1, keepdim=True) * e_f
-        r_sq = (v * v).sum(dim=-1, keepdim=True)
-
-        small = r_sq < 1e-8
-        r_safe = torch.sqrt(torch.where(small, torch.ones_like(r_sq), r_sq))
-        scale = torch.where(small, 1.0 - r_sq / (3.0 * r_max * r_max), (r_max * torch.tanh(r_safe / r_max)) / r_safe)
-        v_scaled = scale * v
-        r_eff_sq = (scale * scale) * r_sq
-        r_eff_safe = torch.sqrt(torch.where(small, torch.ones_like(r_eff_sq), r_eff_sq))
-
-        c_term = torch.where(small, 1.0 - 0.5 * r_eff_sq + (1.0 / 24.0) * r_eff_sq * r_eff_sq, torch.cos(r_eff_safe))
-        s_term = torch.where(
-            small,
-            1.0 - (1.0 / 6.0) * r_eff_sq + (1.0 / 120.0) * r_eff_sq * r_eff_sq,
-            torch.sinc(r_eff_safe / math.pi),
-        )
-        e_steered = c_term * e_f + s_term * v_scaled
-    return e_steered.to(orig_dtype)
+def _resolve_device(device_str: str) -> torch.device:
+    if device_str == "auto":
+        if not torch.cuda.is_available():
+            return torch.device("cpu")
+        dev = torch.device("cuda:1" if torch.cuda.device_count() >= 2 else "cuda:0")
+    else:
+        if device_str.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but not available")
+        dev = torch.device(device_str)
+    if dev.type == "cuda":
+        if dev.index is not None and dev.index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device {device_str} out of range (visible={torch.cuda.device_count()})")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    return dev
 
 
-class SteeredInstructIR(nn.Module):
-
-    def __init__(
-        self,
-        backbone: nn.Module,
-        text_basis: torch.Tensor,
-        res_scale: float = 0.5,
-        hf_scale: float = 0.5,
-        r_max: float = 0.6,
-    ) -> None:
-        super().__init__()
-        if text_basis.shape != (256, D_EXT):
-            raise ValueError(f"Expected text_basis shape (256, {D_EXT}), got {tuple(text_basis.shape)}")
-        self.backbone = backbone.eval().requires_grad_(False)
-        self.register_buffer("text_basis", text_basis.float().clone())
-        k2d = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], dtype=torch.float32) / 16.0
-        self.register_buffer("binomial_kernel", k2d.view(1, 1, 3, 3))
-        self.res_scale = float(res_scale)
-        self.hf_scale = float(hf_scale)
-        self.r_max = float(r_max)
-
-    def _hf_skip(self, skip: torch.Tensor, a_hf_s: torch.Tensor) -> torch.Tensor:
-        g = (self.hf_scale * a_hf_s).reshape(-1, 1, 1, 1).to(skip.dtype)
-        if not a_hf_s.requires_grad and bool((a_hf_s == 0).all().item()):
-            return skip
-        C = skip.shape[1]
-        kernel = self.binomial_kernel.to(device=skip.device, dtype=skip.dtype).expand(C, 1, 3, 3)
-        pad = F.pad(skip, (1, 1, 1, 1), mode="replicate")
-        low = F.conv2d(pad, kernel, groups=C)
-        high = skip - low
-        return skip + g * high
-
-    def _steered_icb(
-        self,
-        icb: nn.Module,
-        x: torch.Tensor,
-        txtembd: torch.Tensor,
-        a_res_s: torch.Tensor,
-    ) -> torch.Tensor:
-        out = icb(x, txtembd)
-        if not a_res_s.requires_grad and bool((a_res_s == 0).all().item()):
-            return out
-        g = (self.res_scale * a_res_s).reshape(-1, 1, 1, 1).to(out.dtype)
-        return out + g * (out - x)
-
-    def forward(
-        self,
-        inp: torch.Tensor,
-        txtembd: torch.Tensor,
-        action: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        if inp.ndim != 4 or inp.shape[1] != 3:
-            raise ValueError(f"Expected inp shape (B, 3, H, W), got {tuple(inp.shape)}")
-        B, _, H, W = inp.shape
-
-        if txtembd.ndim == 1:
-            txtembd = txtembd.unsqueeze(0).expand(B, -1)
-        elif txtembd.ndim == 2 and txtembd.shape[0] == 1 and B > 1:
-            txtembd = txtembd.expand(B, -1)
-        if txtembd.shape != (B, 256):
-            raise ValueError(f"Expected txtembd shape ({B}, 256), got {tuple(txtembd.shape)}")
-
-        if action is None:
-            return self.backbone(inp, txtembd)
-        if action.ndim == 1:
-            action = action.unsqueeze(0).expand(B, -1)
-        if action.shape != (B, D_INTERNAL):
-            raise ValueError(f"Expected action shape ({B}, {D_INTERNAL}), got {tuple(action.shape)}")
-
-        if not action.requires_grad and bool((action == 0).all().item()):
-            return self.backbone(inp, txtembd)
-
-        a_res = action[:, 0:4]
-        a_hf = action[:, 4:8]
-        a_txt = action[:, 8:11]
-
-        e_steered = spherical_steer(txtembd, a_txt, self.text_basis, r_max=self.r_max)
-
-        net = self.backbone
-        padded = net.check_image_size(inp)
-        x = net.intro(padded)
-        encs: List[torch.Tensor] = []
-
-        for s, (encoder, enc_mod, down) in enumerate(
-            zip(net.encoders, net.enc_cond, net.downs, strict=True)
-        ):
-            x = encoder(x)
-            x = self._steered_icb(enc_mod, x, e_steered, a_res[:, s])
-            encs.append(x)
-            x = down(x)
-
-        x = net.middle_blks(x)
-
-        for j, (decoder, up, enc_skip, dec_mod) in enumerate(
-            zip(net.decoders, net.ups, reversed(encs), net.dec_cond, strict=True)
-        ):
-            scale_idx = 3 - j
-            skip_mod = self._hf_skip(enc_skip, a_hf[:, scale_idx])
-            x = decoder(up(x) + skip_mod)
-            x = self._steered_icb(dec_mod, x, e_steered, a_res[:, scale_idx])
-
-        x = net.ending(x) + padded
-        return x[:, :, :H, :W]
-
-
-class StandaloneImageEncoder(nn.Module):
-
-    def __init__(self, out_dim: int = 128, grid_size: int = 128) -> None:
-        super().__init__()
-        self.grid_size = grid_size
-        channels = (3, 24, 48, 64, 64)
-        layers = []
-        for src, dst in zip(channels, channels[1:]):
-            layers.extend((nn.Conv2d(src, dst, 3, stride=2, padding=1), nn.SiLU()))
-        self.conv = nn.Sequential(*layers)
-        self.proj = nn.Sequential(nn.Linear(64 * 2 + 6, out_dim), nn.LayerNorm(out_dim), nn.SiLU())
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_small = F.interpolate(
-            x.float(),
-            size=(self.grid_size, self.grid_size),
-            mode="bilinear",
-            align_corners=False,
-        )
-        feat = self.conv(x_small)
-        mu = feat.mean(dim=(-2, -1))
-        sd = feat.std(dim=(-2, -1), unbiased=False)
-
-        y = rgb_to_luma(x_small)[:, 0]
-        y_mean = y.mean(dim=(-2, -1)).unsqueeze(-1)
-        y_std = y.std(dim=(-2, -1), unbiased=False).unsqueeze(-1)
-        hf_mad = _hh1_mad(y).unsqueeze(-1)
-        rgb_mean = x_small.mean(dim=(-2, -1))
-
-        vec = torch.cat([mu, sd, y_mean, y_std, hf_mad, rgb_mean], dim=-1)
-        return self.proj(vec)
-
-
-class ZeroAnchoredPolicy(nn.Module):
-
-    def __init__(
-        self,
-        action_dim: int = D_INTERNAL,
-        text_dim: int = 256,
-        img_dim: int = 128,
-        hidden_dim: int = 256,
-        use_image: bool = True,
-        use_text: bool = True,
-    ) -> None:
-        super().__init__()
-        self.action_dim = action_dim
-        self.use_image = use_image
-        self.use_text = use_text
-        self.img_encoder = StandaloneImageEncoder(out_dim=img_dim) if use_image else None
-        in_dim = 3 + (img_dim if use_image else 0) + (text_dim if use_text else 0)
-        self.mlp = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, action_dim),
-        )
-        nn.init.normal_(self.mlp[-1].weight, mean=0.0, std=1e-2)
-        nn.init.zeros_(self.mlp[-1].bias)
-
-    def _raw_logits(
-        self,
-        s_img: Optional[torch.Tensor],
-        txtembd: Optional[torch.Tensor],
-        u: torch.Tensor,
-    ) -> torch.Tensor:
-        parts: List[torch.Tensor] = [u.float()]
-        if self.use_image:
-            assert s_img is not None
-            parts.append(s_img)
-        if self.use_text:
-            assert txtembd is not None
-            parts.append(txtembd.float())
-        return self.mlp(torch.cat(parts, dim=-1))
-
-    def logits(self, x: torch.Tensor, u: torch.Tensor, txtembd: Optional[torch.Tensor] = None) -> torch.Tensor:
-        B = x.shape[0]
-        if u.ndim == 1:
-            u = u.unsqueeze(0).expand(B, -1)
-        if txtembd is not None and txtembd.ndim == 1:
-            txtembd = txtembd.unsqueeze(0).expand(B, -1)
-        s_img = self.img_encoder(x) if self.use_image and self.img_encoder is not None else None
-        u_zero = torch.zeros_like(u)
-        return self._raw_logits(s_img, txtembd, u) - self._raw_logits(s_img, txtembd, u_zero)
-
-    def forward(self, x: torch.Tensor, u: torch.Tensor, txtembd: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return torch.tanh(self.logits(x, u, txtembd))
+def load_text_cache(cache_path: Path) -> Dict[str, object]:
+    payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+    if "V_svd" not in payload or "prototypes" not in payload:
+        raise ValueError(f"Invalid text cache (missing V_svd/prototypes): {cache_path}")
+    return payload
