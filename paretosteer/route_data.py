@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import sys
 import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -168,8 +169,17 @@ def _sources(sources):
             yield Path(tok.strip()).resolve()
 
 
+def _workers(n: int = 12) -> int:
+    return max(1, min(n, max(4, (os.cpu_count() or 6) // 2)))
+
+
+def _progress(msg: str) -> None:
+    print(f"[route-data] {msg}", file=sys.stderr, flush=True)
+
+
 def load_blacklist(sources: Sequence[Path | str] | None) -> List[dict]:
     entries = []
+    seen_paths: Dict[Path, str] = {}
     for p in _sources(sources):
         if not p.exists():
             raise FileNotFoundError(p)
@@ -198,18 +208,33 @@ def load_blacklist(sources: Sequence[Path | str] | None) -> List[dict]:
             raise ValueError(f"Unsupported blacklist source: {p}")
         if not images:
             raise ValueError(f"Empty blacklist source: {p}")
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            for (label, _), fp in zip(images, ex.map(image_fingerprint, (img for _, img in images))):
+        for label, img in images:
+            seen_paths.setdefault(img, label)
+    if seen_paths:
+        uniq = list(seen_paths.items())
+        if len(uniq) >= 500:
+            _progress(f"Fingerprinting {len(uniq)} unique blacklist images...")
+        with ThreadPoolExecutor(max_workers=_workers()) as ex:
+            for k, ((_, label), fp) in enumerate(zip(uniq, ex.map(image_fingerprint, (img for img, _ in uniq))), 1):
                 entries.append(dict(label=label, **fp))
+                if len(uniq) >= 500 and (k % 2000 == 0 or k == len(uniq)):
+                    _progress(f"  blacklist fingerprints: {k}/{len(uniq)}")
     return entries
 
 
 def _blacklist_hits(rows, fp_map, entries):
     exact, near = [], []
     hashes = {k: {e[k]: e["label"] for e in entries if e.get(k)} for k in ("pixel_sha256", "file_sha256")}
-    d4 = [e for e in entries if e.get("dhashes_d4")]
+    d4_uniq: Dict[tuple, dict] = {}
+    for e in entries:
+        if e.get("dhashes_d4"):
+            sig = (tuple(e["dhashes_d4"]), tuple(e["phashes_d4"]), e.get("thumb64_b64", "") or e.get("path", ""))
+            d4_uniq.setdefault(sig, e)
+    d4 = list(d4_uniq.values())
     ds = np.array([e["dhashes_d4"] for e in d4], dtype=np.uint64)
     ps = np.array([e["phashes_d4"] for e in d4], dtype=np.uint64)
+
+    pending: Dict[str, Tuple[dict, List[Tuple[str, str]]]] = {}
     for row in rows:
         for role in ("input", "gt"):
             if not row[role + "_path"]:
@@ -218,20 +243,43 @@ def _blacklist_hits(rows, fp_map, entries):
             key = next((k for k in hashes if fp[k] in hashes[k]), None)
             if key:
                 exact.append(dict(id=row["id"], role=role, match=hashes[key][fp[key]], kind=key))
-                continue
-            dd = _min_d4_hamming(ds, fp["dhash0"])
-            pd = _min_d4_hamming(ps, fp["phash0"])
-            for i in np.flatnonzero((dd <= 8) | (pd <= 10)):
+            elif d4:
+                pending.setdefault(fp["pixel_sha256"], (fp, []))[1].append((row["id"], role))
+
+    if not pending:
+        return exact, near
+
+    q_items = list(pending.values())
+    if len(q_items) >= 500:
+        _progress(f"Scanning {len(q_items)} unique query images vs {len(d4)} unique blacklist signatures...")
+
+    def _scan_one(item):
+        fp = item[0]
+        dd = _min_d4_hamming(ds, fp["dhash0"])
+        pd = _min_d4_hamming(ps, fp["phash0"])
+        idx = np.flatnonzero((dd <= 8) | (pd <= 10))
+        return [(int(i), int(dd[i]), int(pd[i])) for i in idx]
+
+    thumb_q: Dict[str, np.ndarray] = {}
+    thumb_b: Dict[int, np.ndarray] = {}
+    with ThreadPoolExecutor(max_workers=_workers()) as ex:
+        for q_no, ((fp, refs), cands) in enumerate(zip(q_items, ex.map(_scan_one, q_items)), 1):
+            for i, d_i, p_i in cands:
                 e = d4[i]
                 if e.get("thumb64_b64"):
-                    ncc = ncc_max_d4_arrays(decode_thumbnail(fp), decode_thumbnail(e))
+                    tq = thumb_q.setdefault(fp["pixel_sha256"], decode_thumbnail(fp))
+                    tb = thumb_b.setdefault(i, decode_thumbnail(e))
+                    ncc = ncc_max_d4_arrays(tq, tb)
                 elif e.get("path") and Path(e["path"]).is_file():
                     ncc = ncc_max_d4(Path(fp["path"]), Path(e["path"]))
                 else:
                     ncc = None
-                if ncc is None or ncc >= 0.85 or (dd[i] <= 4 and pd[i] <= 6):
-                    near.append(dict(id=row["id"], role=role, match=e["label"], dhash=int(dd[i]),
-                                     phash=int(pd[i]), ncc=None if ncc is None else round(ncc, 4)))
+                if ncc is None or ncc >= 0.85 or (d_i <= 4 and p_i <= 6):
+                    ncc_r = None if ncc is None else round(ncc, 4)
+                    for row_id, role in refs:
+                        near.append(dict(id=row_id, role=role, match=e["label"], dhash=d_i, phash=p_i, ncc=ncc_r))
+            if len(q_items) >= 500 and (q_no % 2000 == 0 or q_no == len(q_items)):
+                _progress(f"  blacklist scan: {q_no}/{len(q_items)} near_hits={len(near)}")
     return exact, near
 
 
@@ -241,8 +289,15 @@ def _fingerprints(rows, full=True):
     def read(path):
         return image_fingerprint(Path(path)) if full else dict(pixel_sha256=image_pixel_sha256(Path(path)))
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        return dict(zip(paths, ex.map(read, paths)))
+    if full and len(paths) >= 500:
+        _progress(f"Fingerprinting {len(paths)} unique manifest images...")
+    out: Dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=_workers()) as ex:
+        for k, (path, fp) in enumerate(zip(paths, ex.map(read, paths)), 1):
+            out[path] = fp
+            if full and len(paths) >= 500 and (k % 2000 == 0 or k == len(paths)):
+                _progress(f"  manifest fingerprints: {k}/{len(paths)}")
+    return out
 
 
 def _verify_pixels(rows, fp_map):
@@ -456,13 +511,28 @@ def audit_route_manifest(
         owners, reps = zip(*unique.values())
         d4_d = np.array([fp["dhashes_d4"] for fp in reps], dtype=np.uint64)
         d4_p = np.array([fp["phashes_d4"] for fp in reps], dtype=np.uint64)
-        for i, fp in enumerate(reps[:-1]):
-            dd = _min_d4_hamming(d4_d[i + 1:], fp["dhash0"])
-            pd = _min_d4_hamming(d4_p[i + 1:], fp["phash0"])
-            for j in np.flatnonzero((dd <= 6) & (pd <= 8)) + i + 1:
-                a, b = owners[i], owners[j]
-                if uf.find(a) != uf.find(b) and ncc_max_d4_arrays(decode_thumbnail(fp), decode_thumbnail(reps[j])) >= 0.90:
-                    uf.union(a, b)
+        n_rep = len(reps)
+        if n_rep >= 500:
+            _progress(f"Within-pool near-duplicate scan across {n_rep} unique images...")
+
+        def _within_one(i: int) -> List[int]:
+            dd = _min_d4_hamming(d4_d[i + 1 :], reps[i]["dhash0"])
+            pd = _min_d4_hamming(d4_p[i + 1 :], reps[i]["phash0"])
+            return [int(j) for j in (np.flatnonzero((dd <= 6) & (pd <= 8)) + i + 1)]
+
+        thumb_cache: Dict[int, np.ndarray] = {}
+        with ThreadPoolExecutor(max_workers=_workers()) as ex:
+            for i, js in enumerate(ex.map(_within_one, range(max(0, n_rep - 1)))):
+                a = owners[i]
+                for j in js:
+                    b = owners[j]
+                    if uf.find(a) != uf.find(b):
+                        ta = thumb_cache.setdefault(i, decode_thumbnail(reps[i]))
+                        tb = thumb_cache.setdefault(j, decode_thumbnail(reps[j]))
+                        if ncc_max_d4_arrays(ta, tb) >= 0.90:
+                            uf.union(a, b)
+                if n_rep >= 500 and ((i + 1) % 2000 == 0 or i + 1 == n_rep - 1):
+                    _progress(f"  within-pool scan: {i + 1}/{n_rep - 1}")
 
     # Canonical cluster IDs and split-leakage verification
     clusters: Dict[int, List[int]] = defaultdict(list)
